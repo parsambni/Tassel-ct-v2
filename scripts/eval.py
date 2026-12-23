@@ -57,6 +57,10 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--tta", action="store_true")
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--splits-file", type=Path)
+    parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda or cuda:N")
     args = parser.parse_args()
     if args.split == "test" and not args.confirm_final_test:
         parser.error("Test split is locked. Final evaluation requires --confirm-final-test")
@@ -65,11 +69,18 @@ def main():
 
     cfg = load_config(args.config)
     settings, dataset = cfg["eval"], cfg["dataset"]
-    ids = load_splits(ROOT / dataset["splits_file"])[args.split][:args.limit]
-    cache = ROOT / dataset["cache_dir"]
+    if args.batch_size is not None:
+        if args.batch_size < 1:
+            parser.error("--batch-size must be positive")
+        cfg["data"]["batch_size"] = args.batch_size
+    ids = load_splits(args.splits_file or ROOT / dataset["splits_file"])[args.split][:args.limit]
+    cache = args.cache_dir or ROOT / dataset["cache_dir"]
     path = cache / "manifest.json"
     manifest = json.loads(path.read_text()) if path.exists() else {}
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    selected = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(selected if args.device == "auto" else args.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        parser.error("Requested CUDA device is unavailable")
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     state = torch.load(args.checkpoint, map_location="cpu", weights_only=True)

@@ -28,6 +28,9 @@ class SupervisedEngine:
         self.output = Path(output_dir)
         self.output.mkdir(parents=True, exist_ok=True)
         self.epochs = train["epochs"]
+        self.epoch = 0
+        self.best_score = -float("inf")
+        self.history = []
         self.clip = train["grad_clip_norm"]
         self.amp = self.device.type == "cuda" and train["use_amp"]
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp)
@@ -72,17 +75,78 @@ class SupervisedEngine:
             raise ValueError("Empty epoch or nonfinite loss")
         return total.item() / n, counts.tolist()
 
-    def _save(self, name, epoch, best, row):
+    def load_checkpoint(self, checkpoint_path):
+        """Restore completed epochs, including the post-step scheduler and CSV rows."""
+        path = Path(checkpoint_path)
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        previous = state["config"]
+        for key in ("train_ids", "val_ids"):
+            if previous.get(key) != self.cfg.get(key):
+                raise ValueError(f"Cannot resume with different {key}")
+        if previous["train"]["scheduler"] != self.cfg["train"]["scheduler"]:
+            raise ValueError("Cannot change scheduler type when resuming")
+        self.epoch = state["epoch"]
+        if self.epoch > self.epochs:
+            raise ValueError("Epoch budget is earlier than checkpoint")
+        self.model.load_state_dict(state["model"])
+        self.optimizer.load_state_dict(state["optimizer"])
+        self.scheduler.load_state_dict(state["scheduler"])
+        if self.amp and state["scaler"]:
+            self.scaler.load_state_dict(state["scaler"])
+        self.best_score = state["best"]
+        train = self.cfg["train"]
+        # Extending a finished run must not inherit its terminal zero learning rate.
+        if any(train[k] != previous["train"][k] for k in ("epochs", "lr")):
+            import math
+
+            progress = self.epoch / self.epochs
+            if train["scheduler"] == "poly":
+                self.scheduler.total_iters = self.epochs
+                factor = (1 - progress) ** self.scheduler.power
+            else:
+                self.scheduler.T_max = self.epochs
+                factor = (1 + math.cos(math.pi * progress)) / 2
+            self.scheduler.base_lrs = [train["lr"]]
+            self.optimizer.param_groups[0].update(initial_lr=train["lr"], lr=train["lr"] * factor)
+            self.scheduler._last_lr = [train["lr"] * factor]
+
+        # New checkpoints carry their own history. Older runs use the adjacent CSV.
+        rows = state.get("history", [])
+        source = path.with_name("metrics.csv")
+        if not rows and source.exists():
+            with source.open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+        by_epoch = {int(r["epoch"]): r for r in rows if 0 < int(r["epoch"]) <= self.epoch}
+        by_epoch[self.epoch] = state["metrics"]
+        self.history = [by_epoch[i] for i in sorted(by_epoch)]
+        tmp = self.output / "metrics.csv.tmp"
+        with tmp.open("w", newline="", encoding="utf-8") as log:
+            writer = csv.DictWriter(log, fieldnames=list(state["metrics"]))
+            writer.writeheader()
+            writer.writerows(self.history)
+        tmp.replace(self.output / "metrics.csv")
+        return self.epoch
+
+    def _save(self, name, row):
         tmp = self.output / (name + ".tmp")
-        torch.save(dict(epoch=epoch, model=self.model.state_dict(), config=self.cfg,
+        torch.save(dict(epoch=self.epoch, model=self.model.state_dict(), config=self.cfg,
                         optimizer=self.optimizer.state_dict(), scheduler=self.scheduler.state_dict(),
-                        scaler=self.scaler.state_dict(), best=best, metrics=row), tmp)
+                        scaler=self.scaler.state_dict(), best=self.best_score, metrics=row,
+                        history=self.history), tmp)
         tmp.replace(self.output / name)
 
     def fit(self, train_loader, val_loader):
-        best = -float("inf")
-        with (self.output / "metrics.csv").open("x", newline="", encoding="utf-8") as log:
-            for epoch in range(1, self.epochs + 1):
+        mode = "a" if self.epoch else "x"
+        with (self.output / "metrics.csv").open(mode, newline="", encoding="utf-8") as log:
+            for epoch in range(self.epoch + 1, self.epochs + 1):
+                # Epoch-specific streams avoid replaying epoch one on a restart.
+                seed = self.cfg.get("seed", 42) + epoch - 1
+                torch.manual_seed(seed)
+                dataset = train_loader.dataset
+                if hasattr(dataset, "rng"):
+                    dataset.rng = np.random.default_rng(seed)
+                    if getattr(getattr(dataset, "transform", None), "rng", None) is not None:
+                        dataset.transform.rng = np.random.default_rng(seed)
                 lr = self.optimizer.param_groups[0]["lr"]
                 train_loss, _ = self._epoch(train_loader, True)
                 val_loss, counts = self._epoch(val_loader, False)
@@ -91,16 +155,18 @@ class SupervisedEngine:
                 mean = sum(present) / len(present) if present else None
                 row = dict(epoch=epoch, lr=lr, train_loss=train_loss, val_loss=val_loss,
                            val_dice_c1=scores[0], val_dice_c2=scores[1], val_dice_mean=mean)
+                writer = csv.DictWriter(log, fieldnames=list(row))
                 if epoch == 1:
-                    writer = csv.DictWriter(log, fieldnames=list(row))
                     writer.writeheader()
                 writer.writerow(row)
                 log.flush()
                 self.scheduler.step()
-                if mean is not None and mean > best:
-                    best = mean
-                    self._save("best.pt", epoch, best, row)
-                self._save("last.pt", epoch, best, row)
+                self.epoch = epoch
+                self.history.append(row)
+                if mean is not None and mean > self.best_score:
+                    self.best_score = mean
+                    self._save("best.pt", row)
+                self._save("last.pt", row)
                 print(" ".join(f"{k}={v:.6g}" if v is not None else f"{k}=NA"
                                for k, v in row.items()), flush=True)
 

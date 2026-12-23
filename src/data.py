@@ -209,11 +209,11 @@ def resample_volume(img_vol, label_vol, orig_spacing, target_spacing):
     return image, zoom(label_vol, factors, order=0)
 
 
-def compute_body_roi_bbox(img_hu, label_vol, body_hu_threshold=-500.0, margin=12):
-    """Return native-grid slices enclosing body and labels, or all for empty scans."""
-    if margin < 0 or img_hu.shape != label_vol.shape or img_hu.ndim != 3:
-        raise ValueError("Expected matching volumes and nonnegative margin")
-    mask = (img_hu > body_hu_threshold) | (label_vol > 0)
+def compute_body_roi_bbox(img_hu, body_hu_threshold=-500.0, margin=12):
+    """Return native-grid slices enclosing CT body alone, or all for empty scans."""
+    if margin < 0 or not np.isscalar(body_hu_threshold) or img_hu.ndim != 3:
+        raise ValueError("Expected 3D CT, scalar threshold and nonnegative margin")
+    mask = img_hu > body_hu_threshold
     bounds = []
     for axis, size in enumerate(mask.shape):
         indices = np.flatnonzero(mask.any(axis=tuple(i for i in range(3) if i != axis)))
@@ -247,10 +247,10 @@ def preprocess_patient(image_path, label_path, target_spacing=(0.8, 0.8, 2.5),
     if not np.isfinite(image).all() or not ((label == 0) | (label == 1) | (label == 2)).all():
         raise ValueError(f"Invalid intensities or labels: {image_path}")
     label = label.astype(np.uint8, copy=False)
-    box = compute_body_roi_bbox(image, label, body_hu_threshold, margin)
+    box = compute_body_roi_bbox(image, body_hu_threshold, margin)
     original = [int(np.count_nonzero(label == c)) for c in (1, 2)]
-    if np.count_nonzero(label[box]) != sum(original):
-        raise ValueError(f"Crop lost foreground: {image_path}")
+    cropped = label[box]
+    outside = [n - int(np.count_nonzero(cropped == c)) for c, n in enumerate(original, 1)]
     image, label = resample_volume(image[box], label[box], spacing, target_spacing)
     if max(label.shape) > 65536:
         raise ValueError("Volume exceeds uint16 coordinate range")
@@ -258,6 +258,7 @@ def preprocess_patient(image_path, label_path, target_spacing=(0.8, 0.8, 2.5),
                   label=label, fg_z_indices=np.flatnonzero(label.any(axis=(0, 1))).astype(np.uint16))
     meta = dict(orig_shape=list(scan.shape), orig_spacing=spacing, new_shape=list(label.shape),
                 target_spacing=list(target_spacing), crop=[[s.start, s.stop] for s in box],
+                outside_roi_voxels=sum(outside), outside_roi_by_class=dict(zip(("c1", "c2"), outside)),
                 lost_classes=[])
     rng = np.random.default_rng(2026)
     for c in (1, 2):
@@ -290,7 +291,7 @@ def preprocess_dataset(data_root, cache_dir, config, patient_ids=None, overwrite
         p = patients[pid]
         dest = cache / f"{pid}.npz"
         sources = [p["image_path"], p["label_path"]]
-        signature = dict(paths=sources, modified=[Path(s).stat().st_mtime_ns for s in sources],
+        signature = dict(roi_policy="body_only", paths=sources, modified=[Path(s).stat().st_mtime_ns for s in sources],
                          params=params)
         old = manifest.get(pid, {})
         if (not overwrite and old.get("source") == signature and dest.exists()

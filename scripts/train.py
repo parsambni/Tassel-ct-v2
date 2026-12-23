@@ -53,16 +53,30 @@ class FixedValidationPatches(PatchDataset25D):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/supervised.yaml")
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--labeled-ratio", type=float, default=1.)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--labeled-ratio", type=float)
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--run-name")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--cache-dir", type=Path)
+    parser.add_argument("--splits-file", type=Path)
+    parser.add_argument("--cache-patients", type=int)
+    parser.add_argument("--num-workers", type=int)
+    parser.add_argument("--lr", type=float)
+    parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
-    cfg = load_config(args.config)
+    if args.resume and not args.config:
+        cfg = torch.load(args.resume, map_location="cpu", weights_only=True, mmap=True)["config"]
+    else:
+        cfg = load_config(args.config or ROOT / "configs/supervised.yaml")
+    if args.seed is None:
+        args.seed = cfg.get("seed", 42)
+    if args.labeled_ratio is None:
+        args.labeled_ratio = cfg.get("labeled_ratio", 1.)
+    args.smoke = args.smoke or cfg.get("smoke", False)
     if cfg.get("method", "supervised") != "supervised" or not 0 < args.labeled_ratio <= 1:
         parser.error("Expected supervised mode and labeled ratio in (0, 1]")
     torch.manual_seed(args.seed)
@@ -70,26 +84,47 @@ def main():
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     data, train = cfg["data"], cfg["train"]
+    if args.smoke:
+        train["epochs"] = 2
+        data.update(batch_size=2, patches_per_patient=2, num_workers=0)
+    for key in ("cache_dir", "splits_file"):
+        override = getattr(args, key)
+        cfg["dataset"][key] = str((override or ROOT / cfg["dataset"][key]).resolve())
+    if args.cache_patients is not None:
+        data["lru_cache_patients"] = args.cache_patients
+    if args.num_workers is not None:
+        data["num_workers"] = args.num_workers
+    if args.lr is not None:
+        train["lr"] = args.lr
+    if min(data["lru_cache_patients"], data["num_workers"]) < 0 or not train["lr"] > 0:
+        parser.error("Cache and workers must be nonnegative, LR must be positive")
     if args.epochs is not None:
         train["epochs"] = args.epochs
     if args.batch_size is not None:
         data["batch_size"] = args.batch_size
     if args.output_dir:
-        train["output_dir"] = str(args.output_dir)
+        train["output_dir"] = str(args.output_dir.resolve())
     splits = load_splits(ROOT / cfg["dataset"]["splits_file"])
     if args.smoke:
-        train["epochs"] = 2
-        data.update(batch_size=2, patches_per_patient=2, num_workers=0)
         train_ids, val_ids = splits["train"][:2], splits["val"][:1]
     else:
         train_ids, _ = select_label_budget(splits["train"], args.labeled_ratio, args.seed)
         val_ids = splits["val"]
     if min(train["epochs"], data["batch_size"]) < 1:
         parser.error("Epochs and batch size must be positive")
-    cfg.update(seed=args.seed, train_ids=train_ids, val_ids=val_ids, smoke=args.smoke)
+    cfg.update(labeled_ratio=args.labeled_ratio, seed=args.seed, train_ids=train_ids, val_ids=val_ids, smoke=args.smoke)
     name = args.run_name or datetime.now().strftime(
         ("smoke" if args.smoke else "supervised") + "_%Y%m%d_%H%M%S")
     output = ROOT / train["output_dir"] / name
+    if args.resume and not args.run_name:
+        output = (args.output_dir / args.resume.parent.name if args.output_dir
+                  else args.resume.parent).resolve()
+    if args.resume and output.resolve() != args.resume.resolve().parent and (output / "metrics.csv").exists():
+        parser.error("Choose an unused output directory for a relocated checkpoint")
+    if not args.resume and (output / "metrics.csv").exists():
+        parser.error("Run exists. Choose a new name or pass --resume")
+    train["output_dir"] = str(output.parent)
+    cfg["run_dir"] = str(output)
     cache = VolumeLRUCache(data["lru_cache_patients"])
     common = dict(cache_dir=ROOT / cfg["dataset"]["cache_dir"], patch_size=data["patch_size"],
                   slice_context=data["slice_context"], patches_per_patient=data["patches_per_patient"],
@@ -103,6 +138,12 @@ def main():
     val_loader = DataLoader(validation, batch_size=data["batch_size"])
     model = build_model(cfg)
     engine = SupervisedEngine(model, build_supervised_loss(cfg), cfg, device, output)
+    if args.resume:
+        engine.load_checkpoint(args.resume)
+        print(f"Resumed {args.resume} epoch={engine.epoch} best={engine.best_score}")
+    (output / "config_resolved.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    print(f"cache_dir={common['cache_dir']} cache_patients={cache.max_items} "
+          f"num_workers={data['num_workers']} lr={engine.optimizer.param_groups[0]['lr']}")
     print(f"device={device} amp={engine.amp} parameters={sum(p.numel() for p in model.parameters())}")
     print(f"train={len(train_ids)} val={len(val_ids)} batch_size={data['batch_size']} output={output}")
     if args.smoke:

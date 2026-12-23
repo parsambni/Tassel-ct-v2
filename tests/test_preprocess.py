@@ -14,7 +14,7 @@ def volumes():
     image[9:23, 10:26, 2:6] = 100
     label = np.zeros_like(image, dtype=np.uint8)
     label[10:13, 14:17, 3:5] = 1
-    label[2:4, 3:6, 1:3] = 2
+    label[15:17, 18:21, 3:5] = 2
     return image, label
 
 
@@ -35,8 +35,8 @@ def test_window():
 
 def test_crop():
     image, label = volumes()
-    box = data.compute_body_roi_bbox(image, label, margin=2)
-    assert box == (slice(0, 25), slice(1, 28), slice(0, 8))
+    box = data.compute_body_roi_bbox(image, margin=2)
+    assert box == (slice(7, 25), slice(8, 28), slice(0, 8))
     for c in (1, 2):
         assert (label[box] == c).sum() == (label == c).sum()
 
@@ -53,7 +53,7 @@ def test_cache_roundtrip(tmp_path):
     config = {"preprocess": {"roi_margin_voxels": 2}}
     result = data.preprocess_dataset(tmp_path, cache, config)
     assert result == json.loads((cache / "manifest.json").read_text())
-    assert meta["new_shape"] == [25, 27, 16]
+    assert meta["new_shape"] == [18, 20, 16]
     assert not meta["lost_classes"]
     path = cache / "hepaticvessel_001.npz"
     with zipfile.ZipFile(path) as archive:
