@@ -1,5 +1,6 @@
 """Patient-level discovery, label audit and deterministic split management."""
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -7,7 +8,9 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import pandas as pd
+import torch
 from scipy.ndimage import zoom
+from torch.utils.data import Dataset
 
 
 def discover_msd_patients(data_root):
@@ -308,3 +311,107 @@ def preprocess_dataset(data_root, cache_dir, config, patient_ids=None, overwrite
             if i % 10 == 0 or i == len(ids):
                 print(f"Cached {i}/{len(ids)}", flush=True)
     return {pid: manifest[pid] for pid in ids}
+
+
+class VolumeLRUCache:
+    """Keep at most max_items patient volumes; expose only permitted arrays."""
+
+    def __init__(self, max_items=24):
+        if max_items < 0:
+            raise ValueError("Cache size cannot be negative")
+        self.max_items = max_items
+        self._items = OrderedDict()
+
+    def get(self, path, include_labels=True):
+        path = Path(path)
+        entry = self._items.get(path, {})
+        keys = ["image"]
+        if include_labels:
+            keys.extend(("label", "class1_coords", "class2_coords"))
+        missing = [key for key in keys if key not in entry]
+        if missing:
+            with np.load(path, allow_pickle=False) as archive:
+                entry.update({key: archive[key] for key in missing})
+        if self.max_items:
+            self._items[path] = entry
+            self._items.move_to_end(path)
+            if len(self._items) > self.max_items:
+                self._items.popitem(last=False)
+        return {key: entry[key] for key in keys}
+
+
+class PatchDataset25D(Dataset):
+    """Draw a fresh patch per access, grouping consecutive indices by patient."""
+
+    def __init__(self, patient_ids, cache_dir, patch_size=(256, 256), slice_context=5,
+                 patches_per_patient=4, fg_oversample_prob=.66, include_labels=True,
+                 transform=None, lru_cache=None, seed=42):
+        if len(patch_size) != 2 or min(patch_size) < 1 or patches_per_patient < 1:
+            raise ValueError("Expected positive patch dimensions and patch count")
+        if slice_context < 1 or slice_context % 2 == 0 or not 0 <= fg_oversample_prob <= 1:
+            raise ValueError("Expected odd positive context and probability in [0, 1]")
+        self.patient_ids = list(patient_ids)
+        self.cache_dir = Path(cache_dir)
+        self.patch_size = tuple(patch_size)
+        self.context = np.arange(slice_context) - slice_context // 2
+        self.patches_per_patient = patches_per_patient
+        self.fg_oversample_prob = fg_oversample_prob
+        self.include_labels = include_labels
+        self.transform = transform
+        self.cache = VolumeLRUCache() if lru_cache is None else lru_cache
+        self.rng = np.random.default_rng(seed)
+
+    def __len__(self):
+        return len(self.patient_ids) * self.patches_per_patient
+
+    def _center(self, volume):
+        image = volume["image"]
+        rng = self.rng
+        if not self.include_labels:
+            # Rejection sampling avoids a full-volume scan on ordinary CTs.
+            candidates = rng.integers(image.shape, size=(128, 3))
+            valid = image[tuple(candidates.T)] > .05
+            if valid.any():
+                return candidates[valid.argmax()]
+            tissue = np.flatnonzero(image > .05)
+            if tissue.size:
+                return np.unravel_index(rng.choice(tissue), image.shape)
+        elif rng.random() < self.fg_oversample_prob:
+            c = int(rng.integers(1, 3))
+            coords = volume[f"class{c}_coords"]
+            if not len(coords):
+                coords = volume[f"class{3 - c}_coords"]
+            if len(coords):
+                center = coords[rng.integers(len(coords))].astype(int)
+                radius = np.array(self.patch_size) // 4
+                center[:2] += rng.integers(-radius, radius + 1)
+                return np.clip(center, 0, np.array(image.shape) - 1)
+        return rng.integers(image.shape)
+
+    def __getitem__(self, index):
+        pid = self.patient_ids[index // self.patches_per_patient]
+        volume = self.cache.get(self.cache_dir / f"{pid}.npz", self.include_labels)
+        image = volume["image"]
+        cy, cx, z = self._center(volume)
+        raw, clamped = [], []
+        for center, size, length in zip((cy, cx), self.patch_size, image.shape):
+            # Keep full-size crops inside the scan. Center smaller scans in padding.
+            start = (int(np.clip(center - size // 2, 0, length - size))
+                     if length >= size else -(size - length) // 2)
+            raw.append(np.arange(size) + start)
+            clamped.append(np.clip(raw[-1], 0, length - 1))
+        slices = np.clip(z + self.context, 0, image.shape[2] - 1)
+        patch = image[np.ix_(*clamped, slices)].transpose(2, 0, 1).astype(np.float32)
+        if self.include_labels:
+            label = volume["label"][:, :, z][np.ix_(*clamped)].astype(np.int64)
+            label[raw[0] != clamped[0], :] = 0
+            label[:, raw[1] != clamped[1]] = 0
+        else:
+            label = np.full(self.patch_size, -1, dtype=np.int64)
+        if self.transform is not None:
+            patch, label = self.transform(patch, label)
+        if not self.include_labels:
+            label = np.full(self.patch_size, -1, dtype=np.int64)
+        return dict(image=torch.from_numpy(np.ascontiguousarray(patch, dtype=np.float32)),
+                    label=torch.from_numpy(np.ascontiguousarray(label, dtype=np.int64)),
+                    patient_id=pid, z_index=int(z), is_labeled=self.include_labels)
