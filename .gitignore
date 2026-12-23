@@ -1,0 +1,13 @@
+runs/
+outputs/
+data_cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.pt
+*.pth
+*.npz
+*.npy
+.venv/
+.idea/
+.vscode/
