@@ -1,11 +1,13 @@
 """Patient-level discovery, label audit and deterministic split management."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
 import pandas as pd
+from scipy.ndimage import zoom
 
 
 def discover_msd_patients(data_root):
@@ -188,3 +190,121 @@ def select_label_budget(train_ids, labeled_ratio, seed, audit_df=None):
             raise ValueError("Label budget too small to cover both classes")
     chosen = set((required + [i for i in order if i not in required])[:n])
     return sorted(chosen), sorted(set(ids) - chosen)
+
+
+def resample_volume(img_vol, label_vol, orig_spacing, target_spacing):
+    """Resample aligned HWD arrays with linear HU and nearest label interpolation."""
+    if img_vol.shape != label_vol.shape or img_vol.ndim != 3:
+        raise ValueError("Expected matching 3D arrays")
+    spacing = np.asarray([orig_spacing, target_spacing], dtype=float)
+    if spacing.shape != (2, 3) or not np.isfinite(spacing).all() or spacing.min() <= 0:
+        raise ValueError("Expected three positive spacings")
+    factors = spacing[0] / spacing[1]
+    if np.any(np.rint(factors * img_vol.shape) < 1):
+        raise ValueError("Target spacing would collapse a dimension")
+    image = zoom(img_vol, factors, order=1, output=np.float32)
+    return image, zoom(label_vol, factors, order=0)
+
+
+def compute_body_roi_bbox(img_hu, label_vol, body_hu_threshold=-500.0, margin=12):
+    """Return native-grid slices enclosing body and labels, or all for empty scans."""
+    if margin < 0 or img_hu.shape != label_vol.shape or img_hu.ndim != 3:
+        raise ValueError("Expected matching volumes and nonnegative margin")
+    mask = (img_hu > body_hu_threshold) | (label_vol > 0)
+    bounds = []
+    for axis, size in enumerate(mask.shape):
+        indices = np.flatnonzero(mask.any(axis=tuple(i for i in range(3) if i != axis)))
+        if not len(indices):
+            return tuple(slice(0, n) for n in mask.shape)
+        bounds.append(slice(max(0, int(indices[0]) - margin),
+                            min(size, int(indices[-1]) + margin + 1)))
+    return tuple(bounds)
+
+
+def window_and_normalize_ct(img_hu, hu_min=-100.0, hu_max=300.0):
+    """Clip and scale HU without modifying the source volume."""
+    if not hu_min < hu_max:
+        raise ValueError("Expected increasing window limits")
+    out = np.array(img_hu, dtype=np.float32, copy=True)
+    np.clip(out, hu_min, hu_max, out=out)
+    out -= hu_min
+    out /= hu_max - hu_min
+    return out
+
+
+def preprocess_patient(image_path, label_path, target_spacing=(0.8, 0.8, 2.5),
+                       hu_window=(-100.0, 300.0), body_hu_threshold=-500.0, margin=12):
+    """Return cache arrays and JSON metadata. Crop before changing the voxel grid."""
+    scan, seg = nib.load(image_path), nib.load(label_path)
+    if scan.shape != seg.shape or not np.allclose(scan.affine, seg.affine, atol=1e-4):
+        raise ValueError(f"Unaligned image and mask: {image_path}")
+    spacing = list(map(float, scan.header.get_zooms()[:3]))
+    image = scan.get_fdata(dtype=np.float32, caching="unchanged")
+    label = np.asanyarray(seg.dataobj)
+    if not np.isfinite(image).all() or not ((label == 0) | (label == 1) | (label == 2)).all():
+        raise ValueError(f"Invalid intensities or labels: {image_path}")
+    label = label.astype(np.uint8, copy=False)
+    box = compute_body_roi_bbox(image, label, body_hu_threshold, margin)
+    original = [int(np.count_nonzero(label == c)) for c in (1, 2)]
+    if np.count_nonzero(label[box]) != sum(original):
+        raise ValueError(f"Crop lost foreground: {image_path}")
+    image, label = resample_volume(image[box], label[box], spacing, target_spacing)
+    if max(label.shape) > 65536:
+        raise ValueError("Volume exceeds uint16 coordinate range")
+    arrays = dict(image=window_and_normalize_ct(image, *hu_window).astype(np.float16),
+                  label=label, fg_z_indices=np.flatnonzero(label.any(axis=(0, 1))).astype(np.uint16))
+    meta = dict(orig_shape=list(scan.shape), orig_spacing=spacing, new_shape=list(label.shape),
+                target_spacing=list(target_spacing), crop=[[s.start, s.stop] for s in box],
+                lost_classes=[])
+    rng = np.random.default_rng(2026)
+    for c in (1, 2):
+        indices = np.flatnonzero(label == c)
+        meta[f"class{c}_voxels"] = len(indices)
+        if original[c - 1] and not len(indices):
+            meta["lost_classes"].append(c)
+        if len(indices) > 50000:
+            indices = rng.choice(indices, 50000, replace=False)
+        arrays[f"class{c}_coords"] = np.column_stack(
+            np.unravel_index(indices, label.shape)).astype(np.uint16)
+    return arrays, meta
+
+
+def preprocess_dataset(data_root, cache_dir, config, patient_ids=None, overwrite=False):
+    """Build uncompressed caches atomically, retaining completed patients on resume."""
+    cache = Path(cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    path = cache / "manifest.json"
+    manifest = json.loads(path.read_text()) if path.exists() else {}
+    patients = {p["patient_id"]: p for p in discover_msd_patients(data_root)}
+    ids = sorted(patients if patient_ids is None else set(patient_ids))
+    if not ids or not set(ids).issubset(patients):
+        raise ValueError("Empty or unknown patient selection")
+    params = dict(config.get("preprocess", config))
+    if "roi_margin_voxels" in params:
+        params["margin"] = params.pop("roi_margin_voxels")
+
+    def process(pid):
+        p = patients[pid]
+        dest = cache / f"{pid}.npz"
+        sources = [p["image_path"], p["label_path"]]
+        signature = dict(paths=sources, modified=[Path(s).stat().st_mtime_ns for s in sources],
+                         params=params)
+        old = manifest.get(pid, {})
+        if (not overwrite and old.get("source") == signature and dest.exists()
+                and dest.stat().st_size == old.get("bytes")):
+            return old
+        arrays, meta = preprocess_patient(*sources, **params)
+        tmp = cache / f"{pid}.tmp.npz"
+        np.savez(tmp, **arrays)
+        tmp.replace(dest)
+        return dict(meta, source=signature, bytes=dest.stat().st_size)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for i, (pid, meta) in enumerate(zip(ids, pool.map(process, ids)), 1):
+            manifest[pid] = meta
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            tmp.replace(path)
+            if i % 10 == 0 or i == len(ids):
+                print(f"Cached {i}/{len(ids)}", flush=True)
+    return {pid: manifest[pid] for pid in ids}

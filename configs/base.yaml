@@ -1,1 +1,10 @@
-# Base configuration for TASSEL-CT v2
+dataset:
+  data_root: "E:/Articles/2/dataset/Task08_HepaticVessel/Task08_HepaticVessel"
+  splits_file: "splits/task08_v2.json"
+  cache_dir: "data_cache/task08_preprocessed"
+
+preprocess:
+  target_spacing: [0.8, 0.8, 2.5]  # sx, sy, sz in mm
+  hu_window: [-100.0, 300.0]
+  body_hu_threshold: -500.0
+  roi_margin_voxels: 12
