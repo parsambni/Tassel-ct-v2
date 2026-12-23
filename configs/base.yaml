@@ -58,3 +58,10 @@ train:
   grad_clip_norm: 12.0
   use_amp: true
   output_dir: runs
+
+eval:
+  overlap: 0.5
+  gaussian_sigma_scale: 0.125
+  tta_flips: false
+  small_component_max_voxels: 100
+  medium_component_max_voxels: 1000

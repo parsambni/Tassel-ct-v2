@@ -3,6 +3,7 @@
 import csv
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.nn.utils import clip_grad_norm_
 
@@ -102,3 +103,69 @@ class SupervisedEngine:
                 self._save("last.pt", epoch, best, row)
                 print(" ".join(f"{k}={v:.6g}" if v is not None else f"{k}=NA"
                                for k, v in row.items()), flush=True)
+
+
+def _window_starts(length, width, overlap):
+    step = max(1, round(width * (1 - overlap)))
+    return [*range(0, length - width, step), length - width]
+
+
+@torch.inference_mode()
+def sliding_window_predict_volume(model, image_vol, patch_size=(256, 256), slice_context=5,
+                                  overlap=.5, num_classes=3, batch_size=8, device="cpu",
+                                  use_amp=False, tta_flips=False, gaussian_sigma_scale=.125,
+                                  return_probs=True):
+    """Blend axial probabilities. Return HWD labels and optional float32 CHWD probabilities."""
+    if not 0 <= overlap < 1 or gaussian_sigma_scale <= 0 or batch_size < 1:
+        raise ValueError("Invalid overlap, sigma or batch size")
+    if slice_context < 1 or slice_context % 2 != 1 or min(patch_size) < 1:
+        raise ValueError("Expected positive patch sizes and odd slice context")
+    h, w, depth = image_vol.shape
+    ph, pw = patch_size
+    height, width = max(h, ph), max(w, pw)
+    top, left = (height - h) // 2, (width - w) // 2
+    tiles = [(i, j) for i in _window_starts(height, ph, overlap)
+             for j in _window_starts(width, pw, overlap)]
+    y, x = np.ogrid[:ph, :pw]
+    radius = ((y - (ph - 1) / 2) / ph)**2 + ((x - (pw - 1) / 2) / pw)**2
+    weight = np.exp(-radius / (2 * gaussian_sigma_scale**2)).clip(min=1e-6).astype(np.float32)
+    norm = np.zeros((height, width), np.float32)
+    for i, j in tiles:
+        norm[i:i+ph, j:j+pw] += weight
+    device = torch.device(device)
+    flips = [(), (-1,), (-2,), (-2, -1)] if tta_flips else [()]
+    pred = np.empty((h, w, depth), dtype=np.uint8)
+    probs = np.empty((num_classes, h, w, depth), np.float32) if return_probs else None
+    context = np.arange(slice_context) - slice_context // 2
+    training = model.training
+    model.eval()
+    try:
+        for z in range(depth):
+            indices = np.clip(z + context, 0, depth - 1)
+            stack = np.stack([image_vol[:, :, k] for k in indices])
+            if height != h or width != w:
+                stack = np.pad(stack, ((0, 0), (top, height-h-top), (left, width-w-left)),
+                               mode="edge")
+            blended = np.zeros((num_classes, height, width), np.float32)
+            for offset in range(0, len(tiles), batch_size):
+                chunk = tiles[offset:offset + batch_size]
+                patches = np.stack([stack[:, i:i+ph, j:j+pw] for i, j in chunk])
+                batch = torch.as_tensor(patches, device=device, dtype=torch.float32)
+                total = 0
+                for dims in flips:
+                    with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+                        logits = model(batch.flip(dims) if dims else batch)
+                    scores = logits.float().softmax(1)
+                    total = total + (scores.flip(dims) if dims else scores)
+                for (i, j), scores in zip(chunk, (total / len(flips)).cpu().numpy()):
+                    blended[:, i:i+ph, j:j+pw] += scores * weight
+            blended /= norm
+            cropped = blended[:, top:top+h, left:left+w]
+            if not np.isfinite(cropped).all():
+                raise ValueError(f"Nonfinite predictions at slice {z}")
+            pred[:, :, z] = cropped.argmax(0)
+            if return_probs:
+                probs[:, :, :, z] = cropped
+    finally:
+        model.train(training)
+    return pred, probs
