@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.train import load_config
 from src.data import load_splits
-from src.engine import sliding_window_predict_volume
+from src.engine import sliding_window_predict_volume, sliding_window_predict_volume_3d
 from src.metrics import component_size_stratification, compute_patient_metrics
 from src.models import build_model
 
@@ -87,20 +87,30 @@ def main():
     model_cfg = state.get("config", cfg)["model"]
     model = build_model(model_cfg)
     model.load_state_dict(state["model"])
+    is_3d = model_cfg["name"] == "resunet3d"
+    saved_data = state.get("config", {}).get("data", {})
     del state
-    model.to(device, memory_format=torch.channels_last).eval()
+    layout = torch.channels_last_3d if is_3d else torch.channels_last
+    model.to(device, memory_format=layout).eval()
     options = dict(patch_size=cfg["data"]["patch_size"], slice_context=model_cfg["in_channels"],
                    overlap=settings["overlap"], num_classes=model_cfg["num_classes"],
                    batch_size=cfg["data"]["batch_size"], device=device, use_amp=cfg["train"]["use_amp"],
                    tta_flips=args.tta or settings["tta_flips"],
                    gaussian_sigma_scale=settings["gaussian_sigma_scale"], return_probs=False)
+    predict = sliding_window_predict_volume
+    if is_3d:
+        predict = sliding_window_predict_volume_3d
+        options.pop("slice_context")
+        options["patch_size"] = cfg["data"].get("patch_size_3d", saved_data.get("patch_size_3d", [128, 128, 48]))
+        if args.batch_size is None:
+            options["batch_size"] = cfg["data"]["batch_size"] if "patch_size_3d" in cfg["data"] else saved_data.get("batch_size", 1)
     rows, components = [], []
     for pid in ids:
         spacing = manifest.get(pid, {}).get("target_spacing", cfg["preprocess"]["target_spacing"])
         with np.load(cache / f"{pid}.npz", allow_pickle=False) as archive:
             image, target = archive["image"], archive["label"]
         print(f"{pid}: inference {image.shape} on {device}", flush=True)
-        pred, _ = sliding_window_predict_volume(model, image, **options)
+        pred, _ = predict(model, image, **options)
         del image
         print(f"{pid}: scoring at {spacing} mm", flush=True)
         row = compute_patient_metrics(pred, target, spacing)

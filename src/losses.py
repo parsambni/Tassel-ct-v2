@@ -14,7 +14,7 @@ class BatchDiceLoss(nn.Module):
     def forward(self, logits, target):
         pred = logits.float().softmax(1)[:, self.start:]
         truth = F.one_hot(target, logits.shape[1]).movedim(-1, 1)[:, self.start:].float()
-        axes = (0, 2, 3)
+        axes = (0, *range(2, logits.ndim))
         mass = truth.sum(axes)
         dice = (2 * (pred * truth).sum(axes) + self.smooth) / (
             pred.sum(axes) + mass + self.smooth)
@@ -23,16 +23,23 @@ class BatchDiceLoss(nn.Module):
 
 
 def _erode(x):
+    if x.ndim == 5:
+        neg = -x
+        h = F.max_pool3d(neg, (3, 1, 1), 1, (1, 0, 0))
+        w = F.max_pool3d(neg, (1, 3, 1), 1, (0, 1, 0))
+        d = F.max_pool3d(neg, (1, 1, 3), 1, (0, 0, 1))
+        return -torch.maximum(torch.maximum(h, w), d)
     return torch.minimum(-F.max_pool2d(-x, (3, 1), 1, (1, 0)),
                          -F.max_pool2d(-x, (1, 3), 1, (0, 1)))
 
 
 def soft_skel(x, iterations=3):
     """Accumulate positive residuals of successive soft morphological openings."""
+    pool = F.max_pool3d if x.ndim == 5 else F.max_pool2d
     skeleton = torch.zeros_like(x)
     for _ in range(iterations + 1):
         eroded = _erode(x)
-        delta = F.relu(x - F.max_pool2d(eroded, 3, 1, 1))
+        delta = F.relu(x - pool(eroded, 3, 1, 1))
         skeleton = skeleton + delta * (1 - skeleton)
         x = eroded
     return skeleton
@@ -47,7 +54,7 @@ class SoftclDiceLoss(nn.Module):
     def forward(self, logits, target):
         pred = logits.float().softmax(1)[:, self.classes]
         truth = torch.stack([target == c for c in self.classes], 1).float()
-        axes = (0, 2, 3)
+        axes = (0, *range(2, logits.ndim))
 
         def coverage(mask, other):
             skel = soft_skel(mask, self.iterations)
@@ -97,7 +104,7 @@ class DeepSupervisionWrapper(nn.Module):
             raise ValueError("Expected one weight per head")
         loss = self.weights[0] * self.base_loss(main, target)
         for weight, logits in zip(self.weights[1:], aux):
-            labels = F.interpolate(target[:, None].float(), size=logits.shape[-2:],
+            labels = F.interpolate(target[:, None].float(), size=logits.shape[2:],
                                    mode="nearest")[:, 0].long()
             loss = loss + weight * self.base_loss(logits, labels)
         return loss / sum(self.weights)

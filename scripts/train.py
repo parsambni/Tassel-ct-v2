@@ -13,8 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.augment import WeakAugmentation
-from src.data import PatchDataset25D, VolumeLRUCache, load_splits, select_label_budget
+from src.augment import WeakAugmentation, WeakAugmentation3D
+from src.data import PatchDataset25D, PatchDataset3D, VolumeLRUCache, load_splits, select_label_budget
 from src.engine import SupervisedEngine
 from src.losses import build_supervised_loss
 from src.models import build_model
@@ -39,7 +39,7 @@ def seed_worker(worker_id):
     dataset.transform.rng = np.random.default_rng(torch.initial_seed() + 1)
 
 
-class FixedValidationPatches(PatchDataset25D):
+class _FixedValidation:
     """Replay the same unaugmented locations each epoch without storing patches."""
 
     def __init__(self, *args, seed, **kwargs):
@@ -49,6 +49,14 @@ class FixedValidationPatches(PatchDataset25D):
     def __getitem__(self, index):
         self.rng = np.random.default_rng([self.seed, index])
         return super().__getitem__(index)
+
+
+class FixedValidationPatches(_FixedValidation, PatchDataset25D):
+    pass
+
+
+class FixedValidationPatches3D(_FixedValidation, PatchDataset3D):
+    pass
 
 
 def main():
@@ -84,7 +92,10 @@ def main():
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     data, train = cfg["data"], cfg["train"]
+    is_3d = cfg["model"]["name"] == "resunet3d"
     if args.smoke:
+        if is_3d and device.type == "cpu":
+            data["patch_size_3d"] = [48, 48, 24]
         train["epochs"] = 2
         data.update(batch_size=2, patches_per_patient=2, num_workers=0)
     for key in ("cache_dir", "splits_file"):
@@ -126,13 +137,21 @@ def main():
     train["output_dir"] = str(output.parent)
     cfg["run_dir"] = str(output)
     cache = VolumeLRUCache(data["lru_cache_patients"])
-    common = dict(cache_dir=ROOT / cfg["dataset"]["cache_dir"], patch_size=data["patch_size"],
-                  slice_context=data["slice_context"], patches_per_patient=data["patches_per_patient"],
-                  seed=args.seed, lru_cache=cache)
-    training = PatchDataset25D(train_ids, **common, fg_oversample_prob=data["fg_oversample_prob"],
-                               transform=WeakAugmentation(seed=args.seed, **cfg["augment"]["weak"]))
-    validation = FixedValidationPatches(val_ids, **common,
-                                        fg_oversample_prob=1. if args.smoke else data["fg_oversample_prob"])
+    common = dict(cache_dir=ROOT / cfg["dataset"]["cache_dir"],
+                  patches_per_patient=data["patches_per_patient"], seed=args.seed, lru_cache=cache)
+    weak = cfg["augment"]["weak"]
+    if is_3d:
+        dataset, fixed = PatchDataset3D, FixedValidationPatches3D
+        common["patch_size"] = data["patch_size_3d"]
+        transform = WeakAugmentation3D(seed=args.seed, **{k: weak[k] for k in ("brightness", "contrast", "gamma")})
+    else:
+        dataset, fixed = PatchDataset25D, FixedValidationPatches
+        common.update(patch_size=data["patch_size"], slice_context=data["slice_context"])
+        transform = WeakAugmentation(seed=args.seed, **weak)
+    print(f"model={cfg['model']['name']} patch_size={common['patch_size']}")
+    training = dataset(train_ids, **common, fg_oversample_prob=data["fg_oversample_prob"],
+                       transform=transform)
+    validation = fixed(val_ids, **common, fg_oversample_prob=1. if args.smoke else data["fg_oversample_prob"])
     train_loader = DataLoader(training, batch_size=data["batch_size"], shuffle=True,
                               num_workers=data["num_workers"], worker_init_fn=seed_worker)
     val_loader = DataLoader(validation, batch_size=data["batch_size"])

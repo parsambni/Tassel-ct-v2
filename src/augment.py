@@ -93,11 +93,35 @@ class StrongIntensityAugmentation:
         out += rng.standard_normal(out.shape, dtype=np.float32) * self.noise_std
         if rng.random() < self.blur_prob:
             sigma = rng.uniform(.5, 1.4)
-            gaussian_filter(out, (0, sigma, sigma), output=out)
+            gaussian_filter(out, (0,) + (sigma,) * (out.ndim - 1), output=out)
         if rng.random() < self.cutout_prob:
-            h, w = out.shape[-2:]
-            dy, dx = np.maximum(1, (rng.uniform(.1, .3, 2) * [h, w]).astype(int))
-            y, x = rng.integers([h - dy + 1, w - dx + 1])
-            out[:, y:y + dy, x:x + dx] = rng.random()
+            shape = np.array(out.shape[1:])
+            sizes = np.maximum(1, (rng.uniform(.1, .3, len(shape)) * shape).astype(int))
+            starts = rng.integers(shape - sizes + 1)
+            box = tuple(slice(i, i + n) for i, n in zip(starts, sizes))
+            out[(slice(None), *box)] = rng.random()
         np.clip(out, 0, 1, out=out)
         return torch.from_numpy(out).to(image.device) if tensor else out
+
+
+class StrongIntensityAugmentation3D(StrongIntensityAugmentation):
+    """Intensity jitter, noise, volumetric blur and cuboid erasure on CHWD arrays."""
+
+
+class WeakAugmentation3D:
+    """Paired HWD flips and axial quarter turns followed by image-only jitter."""
+
+    def __init__(self, seed=None, brightness=.05, contrast=(.9, 1.1), gamma=(.9, 1.1)):
+        self.rng = np.random.default_rng(seed)
+        self.intensity = contrast, gamma, brightness
+
+    def __call__(self, image, label):
+        for axis in range(3):
+            if self.rng.random() < .5:
+                image = np.flip(image, axis + 1)
+                label = np.flip(label, axis)
+        # Rectangular patches keep their shape with half turns.
+        k = int(self.rng.integers(4)) if label.shape[0] == label.shape[1] else 2 * int(self.rng.integers(2))
+        image = np.rot90(image, k, axes=(1, 2)).astype(np.float32, copy=False)
+        label = np.rot90(label, k, axes=(0, 1))
+        return _jitter(image, self.rng, *self.intensity), np.ascontiguousarray(label, dtype=np.int64)

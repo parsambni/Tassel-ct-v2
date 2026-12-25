@@ -1,6 +1,7 @@
 """Supervised patch training and foreground-only checkpoint selection."""
 
 import csv
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -13,7 +14,7 @@ def foreground_dice_counts(prediction, target):
     result = []
     for c in (1, 2):
         truth = target == c
-        pred = (prediction == c) & truth.any(dim=(1, 2), keepdim=True)
+        pred = (prediction == c) & truth.any(dim=tuple(range(1, truth.ndim)), keepdim=True)
         result.append(torch.stack([2 * (pred & truth).sum(), pred.sum() + truth.sum()]))
     return torch.stack(result)
 
@@ -235,3 +236,60 @@ def sliding_window_predict_volume(model, image_vol, patch_size=(256, 256), slice
     finally:
         model.train(training)
     return pred, probs
+
+
+@torch.inference_mode()
+def sliding_window_predict_volume_3d(model, image_vol, patch_size=(128, 128, 48),
+                                     overlap=.5, num_classes=3, batch_size=1, device="cpu",
+                                     use_amp=False, tta_flips=False, gaussian_sigma_scale=.125,
+                                     return_probs=True):
+    """Blend Gaussian-weighted CHWD probabilities on a padded HWD grid."""
+    if (len(patch_size) != 3 or min(patch_size) < 1 or image_vol.ndim != 3
+            or min(image_vol.shape) < 1 or batch_size < 1 or not 0 <= overlap < 1
+            or gaussian_sigma_scale <= 0):
+        raise ValueError("Invalid 3D input or sliding-window parameters")
+    device = torch.device(device)
+    padding = []
+    weight = np.ones(patch_size, dtype=np.float32)
+    for axis, (n, p) in enumerate(zip(image_vol.shape, patch_size)):
+        gap = max(0, p - n)
+        padding.append((gap // 2, gap - gap // 2))
+        x = (np.arange(p) - (p - 1) / 2) / (p * gaussian_sigma_scale)
+        shape = [1, 1, 1]
+        shape[axis] = p
+        weight *= np.exp(-.5 * x**2).reshape(shape)
+    np.maximum(weight, 1e-6, out=weight)
+    image = np.pad(image_vol, padding, mode="edge") if any(a+b for a, b in padding) else image_vol
+    starts = [_window_starts(n, p, overlap) for n, p in zip(image.shape, patch_size)]
+    boxes = [tuple(slice(i, i + p) for i, p in zip(start, patch_size))
+             for start in product(*starts)]
+    norm = np.zeros(image.shape, dtype=np.float32)
+    scores = np.zeros((num_classes, *image.shape), dtype=np.float32)
+    flips = [()]
+    if tta_flips:
+        for axis in (2, 3, 4):
+            flips += [dims + (axis,) for dims in flips]
+    training = model.training
+    model.eval()
+    try:
+        for offset in range(0, len(boxes), batch_size):
+            chunk = boxes[offset:offset + batch_size]
+            patches = np.stack([image[box] for box in chunk])[:, None]
+            batch = torch.as_tensor(patches, dtype=torch.float32, device=device)
+            total = 0
+            for dims in flips:
+                with torch.amp.autocast("cuda", enabled=use_amp and device.type == "cuda"):
+                    logits = model(batch.flip(dims) if dims else batch)
+                prob = logits.float().softmax(1)
+                total = total + (prob.flip(dims) if dims else prob)
+            for box, prob in zip(chunk, (total / len(flips)).cpu().numpy()):
+                scores[(slice(None), *box)] += prob * weight
+                norm[box] += weight
+    finally:
+        model.train(training)
+    scores /= norm
+    crop = tuple(slice(a, a+n) for (a, _), n in zip(padding, image_vol.shape))
+    scores = scores[(slice(None), *crop)]
+    if not np.isfinite(scores).all():
+        raise ValueError("Nonfinite volume predictions")
+    return scores.argmax(0).astype(np.uint8), scores if return_probs else None

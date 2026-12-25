@@ -1,0 +1,16 @@
+inherits: base.yaml
+method: supervised
+model:
+  name: resunet3d
+  in_channels: 1
+  num_classes: 3
+  base_channels: 32
+  channel_mults: [1, 2, 4, 8, 10]
+  deep_supervision: true
+data:
+  patch_size_3d: [128, 128, 48]
+  batch_size: 4
+  patches_per_patient: 4
+train:
+  epochs: 150
+  lr: 0.0005

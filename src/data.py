@@ -341,13 +341,13 @@ class VolumeLRUCache:
         return {key: entry[key] for key in keys}
 
 
-class PatchDataset25D(Dataset):
+class _PatchDataset(Dataset):
     """Draw a fresh patch per access, grouping consecutive indices by patient."""
 
     def __init__(self, patient_ids, cache_dir, patch_size=(256, 256), slice_context=5,
                  patches_per_patient=4, fg_oversample_prob=.66, include_labels=True,
                  transform=None, lru_cache=None, seed=42):
-        if len(patch_size) != 2 or min(patch_size) < 1 or patches_per_patient < 1:
+        if len(patch_size) != self.spatial_dims or min(patch_size) < 1 or patches_per_patient < 1:
             raise ValueError("Expected positive patch dimensions and patch count")
         if slice_context < 1 or slice_context % 2 == 0 or not 0 <= fg_oversample_prob <= 1:
             raise ValueError("Expected odd positive context and probability in [0, 1]")
@@ -385,7 +385,7 @@ class PatchDataset25D(Dataset):
             if len(coords):
                 center = coords[rng.integers(len(coords))].astype(int)
                 radius = np.array(self.patch_size) // 4
-                center[:2] += rng.integers(-radius, radius + 1)
+                center[:self.spatial_dims] += rng.integers(-radius, radius + 1)
                 return np.clip(center, 0, np.array(image.shape) - 1)
         return rng.integers(image.shape)
 
@@ -395,18 +395,24 @@ class PatchDataset25D(Dataset):
         image = volume["image"]
         cy, cx, z = self._center(volume)
         raw, clamped = [], []
-        for center, size, length in zip((cy, cx), self.patch_size, image.shape):
+        for center, size, length in zip((cy, cx, z), self.patch_size, image.shape):
             # Keep full-size crops inside the scan. Center smaller scans in padding.
             start = (int(np.clip(center - size // 2, 0, length - size))
                      if length >= size else -(size - length) // 2)
             raw.append(np.arange(size) + start)
             clamped.append(np.clip(raw[-1], 0, length - 1))
-        slices = np.clip(z + self.context, 0, image.shape[2] - 1)
-        patch = image[np.ix_(*clamped, slices)].transpose(2, 0, 1).astype(np.float32)
+        if self.spatial_dims == 3:
+            patch = image[np.ix_(*clamped)][None].astype(np.float32)
+        else:
+            slices = np.clip(z + self.context, 0, image.shape[2] - 1)
+            patch = image[np.ix_(*clamped, slices)].transpose(2, 0, 1).astype(np.float32)
         if self.include_labels:
-            label = volume["label"][:, :, z][np.ix_(*clamped)].astype(np.int64)
-            label[raw[0] != clamped[0], :] = 0
-            label[:, raw[1] != clamped[1]] = 0
+            mask = volume["label"]
+            if self.spatial_dims == 2:
+                mask = mask[:, :, z]
+            label = mask[np.ix_(*clamped)].astype(np.int64)
+            for axis, (indices, valid) in enumerate(zip(raw, clamped)):
+                np.moveaxis(label, axis, 0)[indices != valid] = 0
         else:
             label = np.full(self.patch_size, -1, dtype=np.int64)
         if self.transform is not None:
@@ -416,3 +422,18 @@ class PatchDataset25D(Dataset):
         return dict(image=torch.from_numpy(np.ascontiguousarray(patch, dtype=np.float32)),
                     label=torch.from_numpy(np.ascontiguousarray(label, dtype=np.int64)),
                     patient_id=pid, z_index=int(z), is_labeled=self.include_labels)
+
+
+class PatchDataset25D(_PatchDataset):
+    spatial_dims = 2
+
+
+class PatchDataset3D(_PatchDataset):
+    """Single-channel CHWD patches with aligned volumetric labels."""
+    spatial_dims = 3
+
+    def __init__(self, patient_ids, cache_dir, patch_size=(128, 128, 48),
+                 patches_per_patient=4, fg_oversample_prob=.66, include_labels=True,
+                 transform=None, lru_cache=None, seed=42):
+        super().__init__(patient_ids, cache_dir, patch_size, 1, patches_per_patient,
+                         fg_oversample_prob, include_labels, transform, lru_cache, seed)

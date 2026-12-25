@@ -1,58 +1,74 @@
-"""Residual 2.5D U-Net with center-slice predictions."""
+"""Residual U-Nets for axial stacks and HWD volumes."""
 
 import torch
 from torch import nn
 import torch.nn.functional as F
 
 
-class ResBlock2D(nn.Module):
+class _ResBlock(nn.Module):
     def __init__(self, in_channels, out_channels, dropout=0.):
         super().__init__()
         layers = []
         for width in (in_channels, out_channels):
-            layers.extend([nn.Conv2d(width, out_channels, 3, padding=1, bias=False),
-                           nn.InstanceNorm2d(out_channels, affine=True),
+            layers.extend([self.conv(width, out_channels, 3, padding=1, bias=False),
+                           self.norm(out_channels, affine=True),
                            nn.LeakyReLU(.01, inplace=True)])
         if dropout:
-            layers.append(nn.Dropout2d(dropout))
+            layers.append(self.dropout(dropout))
         self.body = nn.Sequential(*layers)
         self.skip = (nn.Identity() if in_channels == out_channels else
-                     nn.Conv2d(in_channels, out_channels, 1, bias=False))
+                     self.conv(in_channels, out_channels, 1, bias=False))
 
     def forward(self, x):
         return self.body(x) + self.skip(x)
 
 
-class ResUNet25D(nn.Module):
-    """Treat adjacent axial slices as channels. Auxiliary heads run only in training."""
+class ResBlock2D(_ResBlock):
+    conv, norm, dropout = nn.Conv2d, nn.InstanceNorm2d, nn.Dropout2d
 
-    def __init__(self, in_channels=5, num_classes=3, base_channels=32,
+
+class ResBlock3D(_ResBlock):
+    conv, norm, dropout = nn.Conv3d, nn.InstanceNorm3d, nn.Dropout3d
+
+
+class _ResUNet(nn.Module):
+    def __init__(self, in_channels=None, num_classes=3, base_channels=32,
                  channel_mults=(1, 2, 4, 8, 10), deep_supervision=True, dropout=0.):
         super().__init__()
         widths = [base_channels * m for m in channel_mults]
         if len(widths) < (4 if deep_supervision else 2):
             raise ValueError("Too few stages for requested decoder heads")
-        self.factor = 2 ** (len(widths) - 1)
+        if in_channels is None:
+            in_channels = 1 if self.dim == 3 else 5
+        factor = 2 ** (len(widths) - 1)
+        self.factors = (factor, factor, min(8, factor)) if self.dim == 3 else (factor, factor)
         self.deep_supervision = deep_supervision
-        self.stem = ResBlock2D(in_channels, widths[0], dropout)
+        self.stem = self.block(in_channels, widths[0], dropout)
         self.down = nn.ModuleList()
         self.up = nn.ModuleList()
         self.decode = nn.ModuleList()
         for a, b in zip(widths, widths[1:]):
-            self.down.append(nn.Sequential(nn.Conv2d(a, b, 2, stride=2),
-                                           ResBlock2D(b, b, dropout)))
-            self.up.append(nn.ConvTranspose2d(b, a, 2, stride=2))
-            self.decode.append(ResBlock2D(2 * a, a, dropout))
-        self.heads = nn.ModuleList(nn.Conv2d(w, num_classes, 1)
+            stride = (2, 2, 1) if self.dim == 3 and len(self.down) >= 3 else 2
+            self.down.append(nn.Sequential(self.conv(a, b, stride, stride=stride),
+                                           self.block(b, b, dropout)))
+            self.up.append(self.transpose(b, a, stride, stride=stride))
+            self.decode.append(self.block(2 * a, a, dropout))
+        self.heads = nn.ModuleList(self.conv(w, num_classes, 1)
                                    for w in widths[:3 if deep_supervision else 1])
 
     def forward(self, x):
-        h, w = x.shape[-2:]
-        f = self.factor
-        ph, pw = -h % f, -w % f
-        if h + ph == w + pw == f:  # InstanceNorm requires more than one spatial cell.
-            ph += f
-        x = self.stem(F.pad(x, (0, pw, 0, ph), mode="replicate"))
+        shape = x.shape[2:]
+        pad = [-n % f for n, f in zip(shape, self.factors)]
+        if all(n <= f for n, f in zip(shape, self.factors)):
+            pad[0] += self.factors[0]  # InstanceNorm needs multiple spatial cells.
+        padding = tuple(v for p in reversed(pad) for v in (0, p))
+        x = self.stem(F.pad(x, padding, mode="replicate") if any(pad) else x)
+
+        def head(i):
+            scale = 2 ** i
+            crop = tuple(slice(0, (n + scale - 1) // scale) for n in shape)
+            return self.heads[i](x)[(Ellipsis, *crop)]
+
         skips = []
         for block in self.down:
             skips.append(x)
@@ -61,14 +77,24 @@ class ResUNet25D(nn.Module):
         for i in reversed(range(len(skips))):
             x = self.decode[i](torch.cat((self.up[i](x), skips[i]), dim=1))
             if self.training and self.deep_supervision and i in (1, 2):
-                s = 2 ** i
-                aux.append(self.heads[i](x)[..., :(h+s-1)//s, :(w+s-1)//s])
-        main = self.heads[0](x)[..., :h, :w]
+                aux.append(head(i))
+        main = head(0)
         return (main, aux[::-1]) if aux else main
+
+
+class ResUNet25D(_ResUNet):
+    dim, block, conv, transpose = 2, ResBlock2D, nn.Conv2d, nn.ConvTranspose2d
+
+
+class ResUNet3D(_ResUNet):
+    """BCHWD layout, with depth downsampling restricted to the first three stages."""
+    dim, block, conv, transpose = 3, ResBlock3D, nn.Conv3d, nn.ConvTranspose3d
 
 
 def build_model(cfg):
     options = dict(cfg.get("model", cfg))
-    if options.pop("name", "resunet25d") != "resunet25d":
-        raise ValueError("Expected resunet25d")
-    return ResUNet25D(**options)
+    models = {"resunet25d": ResUNet25D, "resunet3d": ResUNet3D}
+    name = options.pop("name", "resunet25d")
+    if name not in models:
+        raise ValueError(f"Unknown model: {name}")
+    return models[name](**options)
