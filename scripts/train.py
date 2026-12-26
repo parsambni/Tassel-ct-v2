@@ -1,4 +1,4 @@
-"""Run supervised patch training on the train and validation partitions."""
+"""Run supervised or semi-supervised patch training on the train and validation partitions."""
 
 import argparse
 from pathlib import Path
@@ -15,7 +15,8 @@ sys.path.insert(0, str(ROOT))
 
 from src.augment import WeakAugmentation, WeakAugmentation3D
 from src.data import PatchDataset25D, PatchDataset3D, VolumeLRUCache, load_splits, select_label_budget
-from src.engine import SupervisedEngine
+from src.engine import SupervisedEngine, SSLEngine
+from copy import deepcopy
 from src.losses import build_supervised_loss
 from src.models import build_model
 
@@ -102,8 +103,10 @@ def main():
     if args.labeled_ratio is None:
         args.labeled_ratio = cfg.get("labeled_ratio", 1.)
     args.smoke = args.smoke or cfg.get("smoke", False)
-    if cfg.get("method", "supervised") != "supervised" or not 0 < args.labeled_ratio <= 1:
-        parser.error("Expected supervised mode and labeled ratio in (0, 1]")
+    method = cfg.get("method", "supervised")
+    if method not in ("supervised", "mt", "bcp") or not 0 < args.labeled_ratio <= 1:
+        parser.error("Expected supervised, mt or bcp and labeled ratio in (0, 1]")
+    ssl = method != "supervised" and args.labeled_ratio < 1.
     try:
         device = select_device(args.device)
     except ValueError as exc:
@@ -137,7 +140,15 @@ def main():
     if args.output_dir:
         train["output_dir"] = str(args.output_dir.resolve())
     splits = load_splits(ROOT / cfg["dataset"]["splits_file"])
-    if args.smoke:
+    if ssl:
+        train_ids, unlabeled_ids = select_label_budget(splits["train"], args.labeled_ratio, args.seed)
+        val_ids = splits["val"]
+        if not train_ids or not unlabeled_ids:
+            parser.error("SSL requires both labeled and unlabeled training patients")
+        if args.smoke:
+            train_ids, unlabeled_ids, val_ids = train_ids[:2], unlabeled_ids[:2], val_ids[:1]
+        cfg["unlabeled_ids"] = unlabeled_ids
+    elif args.smoke:
         train_ids, val_ids = splits["train"][:2], splits["val"][:1]
     else:
         train_ids, _ = select_label_budget(splits["train"], args.labeled_ratio, args.seed)
@@ -146,7 +157,7 @@ def main():
         parser.error("Epochs and batch size must be positive")
     cfg.update(labeled_ratio=args.labeled_ratio, seed=args.seed, train_ids=train_ids, val_ids=val_ids, smoke=args.smoke)
     name = args.run_name or datetime.now().strftime(
-        ("smoke" if args.smoke else "supervised") + "_%Y%m%d_%H%M%S_%f")
+        (("smoke_" if args.smoke else "") + method) + "_%Y%m%d_%H%M%S_%f")
     output = ROOT / train["output_dir"] / name
     if args.resume and not args.run_name:
         output = (args.output_dir / args.resume.parent.name if args.output_dir
@@ -177,7 +188,17 @@ def main():
                               num_workers=data["num_workers"], worker_init_fn=seed_worker)
     val_loader = DataLoader(validation, batch_size=data["batch_size"])
     model = build_model(cfg)
-    engine = SupervisedEngine(model, build_supervised_loss(cfg), cfg, device, output)
+    engine_args = (model, build_supervised_loss(cfg), cfg, device, output)
+    if ssl:
+        unlabeled = dataset(unlabeled_ids, **common, include_labels=False, transform=deepcopy(transform))
+        unlabeled_loader = DataLoader(unlabeled, batch_size=data["batch_size"], shuffle=True,
+                                      num_workers=data["num_workers"], worker_init_fn=seed_worker)
+        engine = SSLEngine(*engine_args, unlabeled_loader=unlabeled_loader)
+        print(f"method={method} unlabeled={len(unlabeled_ids)} eval_teacher={cfg['ssl']['eval_teacher']}")
+        if args.smoke:
+            print(f"unlabeled_ids={unlabeled_ids}")
+    else:
+        engine = SupervisedEngine(*engine_args)
     if args.resume:
         engine.load_checkpoint(args.resume)
         print(f"Resumed {args.resume} epoch={engine.epoch} best={engine.best_score}")

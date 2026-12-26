@@ -1,4 +1,4 @@
-"""Supervised patch training and foreground-only checkpoint selection."""
+"""Supervised and semi-supervised patch training and foreground-only checkpoint selection."""
 
 import csv
 from itertools import product
@@ -49,20 +49,33 @@ class SupervisedEngine:
         else:
             raise ValueError("Expected poly or cosine")
 
+    def _training_loss(self, batch):
+        logits = self.model(batch["image"].to(self.device))
+        return self.criterion(logits, batch["label"].to(self.device))
+
+    def _training_batches(self, loader):
+        return loader
+
+    def _validation_model(self):
+        return self.model
+
     def _epoch(self, loader, training):
         self.model.train(training)
         total = torch.zeros((), device=self.device)
         counts = torch.zeros((2, 2), device=self.device, dtype=torch.long)
         n = 0
-        for batch in loader:
-            x = batch["image"].to(self.device)
-            y = batch["label"].to(self.device)
+        batches = self._training_batches(loader) if training else loader
+        for batch in batches:
             if training:
                 self.optimizer.zero_grad(set_to_none=True)
             with torch.set_grad_enabled(training):
                 with torch.amp.autocast("cuda", enabled=self.amp):
-                    outputs = self.model(x)
-                    loss = self.criterion(outputs, y)
+                    if training:
+                        loss = self._training_loss(batch)
+                    else:
+                        y = batch["label"].to(self.device)
+                        outputs = self._validation_model()(batch["image"].to(self.device))
+                        loss = self.criterion(outputs, y)
                 if training:
                     self.scaler.scale(loss).backward()
                     self.scaler.unscale_(self.optimizer)
@@ -71,8 +84,9 @@ class SupervisedEngine:
                     self.scaler.update()
                 else:
                     counts += foreground_dice_counts(outputs.argmax(1), y)
-            total += loss.detach() * len(x)
-            n += len(x)
+            size = len(batch["image"])
+            total += loss.detach() * size
+            n += size
         if not n or not total.isfinite():
             raise ValueError("Empty epoch or nonfinite loss")
         return total.item() / n, counts.tolist()
@@ -82,7 +96,7 @@ class SupervisedEngine:
         path = Path(checkpoint_path)
         state = torch.load(path, map_location="cpu", weights_only=True)
         previous = state["config"]
-        for key in ("train_ids", "val_ids"):
+        for key in ("train_ids", "val_ids", "unlabeled_ids", "method"):
             if previous.get(key) != self.cfg.get(key):
                 raise ValueError(f"Cannot resume with different {key}")
         if previous["train"]["scheduler"] != self.cfg["train"]["scheduler"]:
@@ -90,7 +104,7 @@ class SupervisedEngine:
         self.epoch = state["epoch"]
         if self.epoch > self.epochs:
             raise ValueError("Epoch budget is earlier than checkpoint")
-        self.model.load_state_dict(state["model"])
+        self._restore_models(state)
         self.optimizer.load_state_dict(state["optimizer"])
         self.scheduler.load_state_dict(state["scheduler"])
         if self.amp and state["scaler"]:
@@ -129,9 +143,15 @@ class SupervisedEngine:
         tmp.replace(self.output / "metrics.csv")
         return self.epoch
 
+    def _restore_models(self, state):
+        self.model.load_state_dict(state["model"])
+
+    def _model_state(self):
+        return {"model": self.model.state_dict()}
+
     def _save(self, name, row):
         tmp = self.output / (name + ".tmp")
-        torch.save(dict(epoch=self.epoch, model=self.model.state_dict(), config=self.cfg,
+        torch.save(dict(epoch=self.epoch, **self._model_state(), config=self.cfg,
                         optimizer=self.optimizer.state_dict(), scheduler=self.scheduler.state_dict(),
                         scaler=self.scaler.state_dict(), best=self.best_score, metrics=row,
                         history=self.history), tmp)
@@ -173,6 +193,59 @@ class SupervisedEngine:
                 print(" ".join(f"{k}={v:.6g}" if v is not None else f"{k}=NA"
                                for k, v in row.items()),
                       f"epoch_sec={perf_counter() - started:.3f}", flush=True)
+
+
+class SSLEngine(SupervisedEngine):
+    """Run one pass over the longer stream, restarting the shorter without caching batches."""
+
+    def __init__(self, model, criterion, cfg, device, output_dir, unlabeled_loader):
+        super().__init__(model, criterion, cfg, device, output_dir)
+        from .methods import build_ssl_method
+
+        self.unlabeled_loader = unlabeled_loader
+        self.method = build_ssl_method(cfg, self.model, self.criterion, self.device)
+        # GradScaler skips optimizer.step on overflow, so this hook also skips EMA.
+        self.optimizer.register_step_post_hook(self._update_teacher)
+
+    def _update_teacher(self, optimizer, args, kwargs):
+        self.method.ema.update(self.model)
+
+    def _validation_model(self):
+        return self.method.ema if self.cfg["ssl"]["eval_teacher"] else self.model
+
+    def _training_batches(self, loader):
+        other = self.unlabeled_loader
+        if not len(loader) or not len(other):
+            raise ValueError("SSL requires both labeled and unlabeled batches")
+        seed = self.cfg.get("seed", 42) + self.epoch
+        other.dataset.rng = np.random.default_rng(seed + 10000)
+        if other.dataset.transform is not None:
+            other.dataset.transform.rng = np.random.default_rng(seed + 20000)
+        if hasattr(self.method, "strong"):
+            self.method.strong.rng = np.random.default_rng(seed + 30000)
+
+        def repeat(source):
+            while True:
+                yield from source
+
+        labeled, unlabeled = repeat(loader), repeat(other)
+        for _ in range(max(len(loader), len(other))):
+            batch = next(labeled)
+            yield {**batch, "unlabeled_image": next(unlabeled)["image"]}
+
+    def _training_loss(self, batch):
+        return self.method(batch, {"image": batch["unlabeled_image"]}, self.epoch)
+
+    def _model_state(self):
+        student = self.model.state_dict()
+        return dict(model=student, model_state_dict=student,
+                    teacher_state_dict=self.method.ema.teacher.state_dict(),
+                    ema_step=self.method.ema.step)
+
+    def _restore_models(self, state):
+        self.model.load_state_dict(state["model_state_dict"])
+        self.method.ema.teacher.load_state_dict(state["teacher_state_dict"])
+        self.method.ema.step = state["ema_step"]
 
 
 def _window_starts(length, width, overlap):

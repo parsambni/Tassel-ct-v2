@@ -1,0 +1,15 @@
+inherits: ../supervised_3d.yaml
+method: bcp
+ssl:
+  ema_decay: 0.99
+  lambda_u: 1.0
+  rampup_epochs: 20
+  pseudo_threshold: 0.85
+  pseudo_dice_weight: 1.0
+  pseudo_ce_weight: 1.0
+  consistency_weight: 0.5
+  eval_teacher: true
+  cutmix_ratio_range: [0.3, 0.6]
+  unlabeled_alpha: 0.5
+train:
+  epochs: 80

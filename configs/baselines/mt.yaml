@@ -1,0 +1,13 @@
+inherits: ../supervised_3d.yaml
+method: mt
+ssl:
+  ema_decay: 0.99
+  lambda_u: 1.0
+  rampup_epochs: 20
+  pseudo_threshold: 0.85
+  pseudo_dice_weight: 1.0
+  pseudo_ce_weight: 1.0
+  consistency_weight: 0.5
+  eval_teacher: true
+train:
+  epochs: 80

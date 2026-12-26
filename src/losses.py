@@ -1,5 +1,6 @@
 """Batch foreground overlap and differentiable centerline supervision."""
 
+import math
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -117,3 +118,47 @@ def build_supervised_loss(cfg):
     options = dict(cfg.get("loss", cfg))
     weights = options.pop("deep_supervision_weights", (1., .5, .25))
     return DeepSupervisionWrapper(DiceCECLDiceLoss(**options), weights)
+
+
+def masked_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, dice_weight=1.,
+                               ce_weight=1., smooth=1e-5):
+    """Masked foreground batch Dice and mean CE. Empty selections retain a zero gradient."""
+    mask = reliable_mask.bool()
+    labels = pseudo_labels.long().masked_fill(~mask, 0)
+    scores = logits.float()
+    ce = F.cross_entropy(scores, labels, reduction="none")
+    ce = (ce * mask).sum() / mask.sum().clamp_min(1)
+    probs = scores.softmax(1)[:, 1:] * mask[:, None]
+    truth = F.one_hot(labels, scores.shape[1]).movedim(-1, 1)[:, 1:].float()
+    axes = (0, *range(2, logits.ndim))
+    mass = truth.sum(axes)
+    dice = (2 * (probs * truth).sum(axes) + smooth) / (probs.sum(axes) + mass + smooth)
+    present = mass > 0
+    overlap = ((1 - dice) * present).sum() / present.sum().clamp_min(1)
+    return dice_weight * overlap + ce_weight * ce
+
+
+def probability_consistency_loss(student_logits, teacher_logits, weight_map=None, method="mse"):
+    """Mean discrepancy across the full view unless explicit spatial weights are provided."""
+    student = student_logits.float()
+    teacher = teacher_logits.detach().float().softmax(1)
+    if method == "mse":
+        error = (student.softmax(1) - teacher).square().mean(1)
+    elif method == "kl":
+        error = F.kl_div(student.log_softmax(1), teacher, reduction="none").sum(1)
+    else:
+        raise ValueError("Expected mse or kl")
+    if weight_map is None:
+        return error.mean()
+    if weight_map.ndim == student.ndim:
+        weight_map = weight_map.squeeze(1)
+    weights = weight_map.float().expand_as(error)
+    return (weights * error).sum() / weights.sum().clamp_min(1e-12)
+
+
+def sigmoid_rampup(current_epoch, rampup_epochs):
+    """Gaussian ramp from exp(-5) to one, using zero-based epoch indices."""
+    if rampup_epochs <= 0:
+        return 1.
+    t = min(1., max(0., current_epoch / rampup_epochs))
+    return math.exp(-5 * (1 - t)**2)

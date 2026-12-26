@@ -12,7 +12,7 @@ preprocess:
 data:
   patch_size: [256, 256]
   slice_context: 5
-  fg_oversample_prob: 0.66
+  fg_oversample_prob: 0.40
   patches_per_patient: 4
   lru_cache_patients: 24
   batch_size: 8

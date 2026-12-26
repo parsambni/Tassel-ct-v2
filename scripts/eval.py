@@ -49,13 +49,18 @@ def summarize(rows, components):
                 components=pooled)
 
 
-def load_member(path, cfg, device, batch_size, tta_mode):
+def load_member(path, cfg, device, batch_size, tta_mode, use_student=False):
     """Resolve geometry independently for each checkpoint."""
     state = torch.load(path, map_location="cpu", weights_only=True)
     model_cfg = state.get("config", cfg)["model"]
     data = state.get("config", {}).get("data", {})
     model = build_model(model_cfg)
-    model.load_state_dict(state["model"])
+    if "teacher_state_dict" in state and not use_student:
+        model.load_state_dict(state["teacher_state_dict"])
+        model.weight_source = "teacher"
+    else:
+        model.load_state_dict(state.get("model_state_dict", state.get("model")))
+        model.weight_source = "student"
     is_3d = model_cfg["name"] == "resunet3d"
     if model_cfg.get("num_classes", 3) != 3:
         raise ValueError("Expected three-class checkpoints")
@@ -102,6 +107,8 @@ def ensemble_probabilities(members, image, weights=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--checkpoint", type=Path, required=True, nargs="+")
+    parser.add_argument("--use-student", action="store_true",
+                        help="Use student weights even when an EMA teacher is available")
     parser.add_argument("--ensemble-weights", type=float, nargs="+")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/base.yaml")
     parser.add_argument("--split", choices=("val", "test"), default="val")
@@ -150,7 +157,10 @@ def main():
         parser.error("Requested CUDA device is unavailable")
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
-    members = [load_member(p, cfg, device, args.batch_size, mode) for p in args.checkpoint]
+    members = [load_member(p, cfg, device, args.batch_size, mode, args.use_student)
+               for p in args.checkpoint]
+    sources = [model.weight_source for model, _, _ in members]
+    print(f"Checkpoint weights: {sources}")
     output = args.output_dir or args.checkpoint[0].parent / f"eval_{args.split}"
     output.mkdir(parents=True, exist_ok=True)
     predictions = output / "validation_predictions"
@@ -195,7 +205,7 @@ def main():
             apply_filters(*case, i)
         print(f"Validation parameters: {params}")
 
-    summary = dict(split=args.split, patient_ids=ids, patient_count=len(ids),
+    summary = dict(weights=sources[0] if len(set(sources)) == 1 else sources, split=args.split, patient_ids=ids, patient_count=len(ids),
                    checkpoints=list(map(str, args.checkpoint)), ensemble_weights=weights.tolist(),
                    evaluation={**settings, "tta_mode": mode, "tta_flips": mode != "none"},
                    params=params)
