@@ -177,6 +177,8 @@ class SupervisedEngine:
                     if getattr(getattr(dataset, "transform", None), "rng", None) is not None:
                         dataset.transform.rng = np.random.default_rng(seed)
                 lr = self.optimizer.param_groups[0]["lr"]
+                self.diagnostic_sums = {}
+                self.diagnostic_steps = 0
                 train_loss, _ = self._epoch(train_loader, True)
                 val_loss, counts = self._epoch(val_loader, False)
                 scores = [a / b if b else None for a, b in counts]
@@ -184,6 +186,8 @@ class SupervisedEngine:
                 mean = sum(present) / len(present) if present else None
                 row = dict(epoch=epoch, lr=lr, train_loss=train_loss, val_loss=val_loss,
                            val_dice_c1=scores[0], val_dice_c2=scores[1], val_dice_mean=mean)
+                row.update({key: (value / self.diagnostic_steps).item()
+                            for key, value in self.diagnostic_sums.items()})
                 writer = csv.DictWriter(log, fieldnames=list(row))
                 if epoch == 1:
                     writer.writeheader()
@@ -247,11 +251,19 @@ class SSLEngine(SupervisedEngine):
             yield {**batch, "unlabeled_image": next(unlabeled)["image"]}
 
     def _training_loss(self, batch):
-        return self.method(batch, {"image": batch["unlabeled_image"]}, self.epoch)
+        loss = self.method(batch, {"image": batch["unlabeled_image"]}, self.epoch)
+        for key, value in getattr(self.method, "diagnostics", {}).items():
+            self.diagnostic_sums[key] = self.diagnostic_sums.get(key, 0.) + value.detach()
+        self.diagnostic_steps += 1
+        return loss
 
     def _model_state(self):
         student = self.model.state_dict()
         state = dict(model=student, model_state_dict=student)
+        # Only method-local buffers: student and teacher have separate checkpoint keys.
+        buffers = dict(self.method.named_buffers(recurse=False))
+        if buffers:
+            state["method_state_dict"] = buffers
         if self.ema is not None:
             state.update(teacher_state_dict=self.ema.teacher.state_dict(), ema_step=self.ema.step)
         if self.secondary is not None:
@@ -260,6 +272,8 @@ class SSLEngine(SupervisedEngine):
 
     def _restore_models(self, state):
         self.model.load_state_dict(state["model_state_dict"])
+        for key, buffer in self.method.named_buffers(recurse=False):
+            buffer.copy_(state["method_state_dict"][key])
         if self.ema is not None:
             self.ema.teacher.load_state_dict(state["teacher_state_dict"])
             self.ema.step = state["ema_step"]

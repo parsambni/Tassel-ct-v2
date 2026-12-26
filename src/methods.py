@@ -8,8 +8,10 @@ from torch import nn
 import torch.nn.functional as F
 
 from .models import build_model
-from .augment import StrongIntensityAugmentation, StrongIntensityAugmentation3D
-from .losses import masked_pseudo_dice_ce_loss, probability_consistency_loss, sigmoid_rampup
+from .augment import (StrongIntensityAugmentation, StrongIntensityAugmentation3D,
+                      apply_boundary_uncertainty_augmentation)
+from .losses import (class_balanced_pseudo_dice_ce_loss, masked_pseudo_dice_ce_loss,
+                     probability_consistency_loss, sigmoid_rampup, topological_consistency_loss)
 
 
 class EMAModel(nn.Module):
@@ -259,7 +261,82 @@ class URPCMethod(_SSLMethod):
         return supervised + self.weight(epoch) * consistency / len(probs)
 
 
-SSL_METHODS = {"mt": MeanTeacherMethod, "bcp": BCPMethod, "uamt": UAMTMethod,
+class TasselV2Method(MeanTeacherMethod):
+    """Mean Teacher with four independently switchable extensions."""
+
+    def __init__(self, cfg, model, sup_loss_fn, device):
+        super().__init__(cfg, model, sup_loss_fn, device)
+        classes = cfg["model"]["num_classes"]
+        self.register_buffer("tau_g", torch.zeros((), device=device))
+        self.register_buffer("p_c", torch.zeros(classes, device=device))
+        self.diagnostics = {}
+
+    @torch.no_grad()
+    def update_thresholds(self, probabilities):
+        """EMA of mean maximum confidence and class marginals, initialized on first use."""
+        opt = self.options
+        if not opt["use_class_adaptive_threshold"]:
+            return torch.full_like(self.p_c, opt["fixed_threshold"])
+        axes = (0, *range(2, probabilities.ndim))
+        # A valid batch always has positive mean maximum probability.
+        rate = torch.where(self.tau_g == 0, 1., 1. - opt["thresh_ema"])
+        self.tau_g.lerp_(probabilities.amax(1).mean(), rate)
+        self.p_c.lerp_(probabilities.mean(axes), rate)
+        return (self.tau_g * self.p_c / self.p_c.max().clamp_min(1e-8)).clamp(
+            opt["thresh_min"], opt["thresh_max"])
+
+    def masked(self, logits, labels, mask):
+        if not self.options["use_class_balanced_pseudo"]:
+            return super().masked(logits, labels, mask)
+        return class_balanced_pseudo_dice_ce_loss(
+            logits, labels, mask, self.options["bg_pseudo_weight"],
+            self.options["pseudo_dice_weight"], self.options["pseudo_ce_weight"])
+
+    def _paste_loss(self, x, y, strong, pseudo, reliable):
+        """Exchange a reliable subregion both ways. Score only the two pasted regions."""
+        n = min(len(x), len(strong))
+        box = generate_cutmix_mask(y.shape[1:], self.options["cutmix_ratio_range"], x.device)
+        selected = reliable[:n] & box.bool()
+        if not selected.any():
+            return x.new_zeros(())
+        into_l = torch.where(selected[:, None], strong[:n], x[:n])
+        into_u = torch.where(selected[:, None], x[:n], strong[:n])
+        logits = _main(self.student(torch.cat([into_l, into_u])))
+        pseudo_loss = self.masked(logits[:n], pseudo[:n], selected)
+        known_loss = masked_pseudo_dice_ce_loss(logits[n:], y[:n], selected)
+        return .5 * (pseudo_loss + known_loss)
+
+    def forward(self, labeled, unlabeled, epoch):
+        opt = self.options
+        x, y, weak = self.inputs(labeled, unlabeled)
+        teacher = self.ema(weak)
+        probabilities = teacher.float().softmax(1)
+        confidence, pseudo = probabilities.max(1)
+        thresholds = self.update_thresholds(probabilities)
+        valid = confidence >= thresholds[pseudo]
+        self.diagnostics = {f"thr_c{c}": t for c, t in enumerate(thresholds)}
+        for c in (1, 2):
+            predicted = pseudo == c
+            self.diagnostics[f"cov_c{c}"] = (valid & predicted).sum() / predicted.sum().clamp_min(1)
+
+        strong = torch.stack([self.strong(sample) for sample in unlabeled["image"]]).to(x.device)
+        if opt["use_targeted_aug"]:
+            strong = apply_boundary_uncertainty_augmentation(
+                strong, pseudo, confidence, opt["boundary_radius"], opt["boundary_emphasis"],
+                opt["target_noise_std"], opt["target_intensity_scale"])
+        supervised = self.sup_loss(self.student(x), y)
+        logits = _main(self.student(strong))
+        unsup = self.masked(logits, pseudo, valid)
+        unsup = unsup + opt["consistency_weight"] * probability_consistency_loss(logits, teacher)
+        if opt["use_targeted_aug"] and opt["use_confident_copypaste"]:
+            if torch.rand(()).item() < opt["copypaste_prob"]:
+                unsup = unsup + self._paste_loss(x, y, strong, pseudo, valid)
+        if opt["use_topo_consistency"]:
+            unsup = unsup + opt["topo_weight"] * topological_consistency_loss(logits, teacher)
+        return supervised + self.weight(epoch) * unsup
+
+
+SSL_METHODS = {"tassel_v2": TasselV2Method, "mt": MeanTeacherMethod, "bcp": BCPMethod, "uamt": UAMTMethod,
                "cps": CPSMethod, "mcnet": MCNetMethod, "urpc": URPCMethod}
 
 

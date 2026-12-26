@@ -123,11 +123,28 @@ def build_supervised_loss(cfg):
 def masked_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, dice_weight=1.,
                                ce_weight=1., smooth=1e-5):
     """Masked foreground batch Dice and mean CE. Empty selections retain a zero gradient."""
+    return _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, None)
+
+
+def class_balanced_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, bg_weight=.25,
+                                       dice_weight=1., ce_weight=1., smooth=1e-5):
+    """Sum independently normalized foreground CE and downweighted background CE."""
+    return _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, bg_weight)
+
+
+def _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, bg_weight):
     mask = reliable_mask.bool()
     labels = pseudo_labels.long().masked_fill(~mask, 0)
     scores = logits.float()
     ce = F.cross_entropy(scores, labels, reduction="none")
-    ce = (ce * mask).sum() / mask.sum().clamp_min(1)
+
+    def mean_ce(region):
+        return (ce * region).sum() / region.sum().clamp_min(1)
+
+    if bg_weight is None:
+        classification = mean_ce(mask)
+    else:
+        classification = mean_ce(labels > 0) + bg_weight * mean_ce(mask & (labels == 0))
     probs = scores.softmax(1)[:, 1:] * mask[:, None]
     truth = F.one_hot(labels, scores.shape[1]).movedim(-1, 1)[:, 1:].float()
     axes = (0, *range(2, logits.ndim))
@@ -135,7 +152,31 @@ def masked_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, dice_weight
     dice = (2 * (probs * truth).sum(axes) + smooth) / (probs.sum(axes) + mass + smooth)
     present = mass > 0
     overlap = ((1 - dice) * present).sum() / present.sum().clamp_min(1)
-    return dice_weight * overlap + ce_weight * ce
+    return dice_weight * overlap + ce_weight * classification
+
+
+def topological_consistency_loss(student_logits, teacher_logits, weight_map=None,
+                                 target_classes=(1,), iterations=3):
+    """Soft centerline precision/sensitivity on aligned probability fields."""
+    classes = list(target_classes)
+    student = student_logits.float().softmax(1)[:, classes]
+    teacher = teacher_logits.detach().float().softmax(1)[:, classes]
+    axes = (0, *range(2, student.ndim))
+    if weight_map is not None:
+        weight_map = weight_map.detach().float()
+        if weight_map.ndim == student.ndim - 1:
+            weight_map = weight_map.unsqueeze(1)
+
+    def coverage(source, other):
+        skeleton = soft_skel(source, iterations)
+        if weight_map is not None:
+            skeleton = skeleton * weight_map
+        return ((skeleton * other).sum(axes) + 1e-5) / (skeleton.sum(axes) + 1e-5)
+
+    precision = coverage(student, teacher)
+    sensitivity = coverage(teacher, student)
+    score = 2 * precision * sensitivity / (precision + sensitivity).clamp_min(1e-8)
+    return (1 - score).mean()
 
 
 def probability_consistency_loss(student_logits, teacher_logits, weight_map=None, method="mse"):

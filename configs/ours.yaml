@@ -1,0 +1,34 @@
+inherits: supervised_3d.yaml
+method: tassel_v2
+train:
+  epochs: 80
+ssl:
+  ema_decay: 0.99
+  lambda_u: 1.0
+  rampup_epochs: 20
+  eval_teacher: true
+
+  use_class_adaptive_threshold: true
+  use_class_balanced_pseudo: true
+  use_targeted_aug: true
+  use_topo_consistency: true
+
+  fixed_threshold: 0.85
+  thresh_ema: 0.99
+  thresh_min: 0.55
+  thresh_max: 0.95
+
+  bg_pseudo_weight: 0.25
+  pseudo_dice_weight: 1.0
+  pseudo_ce_weight: 1.0
+  consistency_weight: 0.5
+
+  boundary_radius: 2
+  boundary_emphasis: 1.5
+  target_noise_std: 0.06
+  target_intensity_scale: 0.20
+  use_confident_copypaste: true
+  copypaste_prob: 0.5
+  cutmix_ratio_range: [0.3, 0.55]
+
+  topo_weight: 0.2

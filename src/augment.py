@@ -2,6 +2,7 @@
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from scipy.ndimage import affine_transform, gaussian_filter
 
 
@@ -125,3 +126,21 @@ class WeakAugmentation3D:
         image = np.rot90(image, k, axes=(1, 2)).astype(np.float32, copy=False)
         label = np.rot90(label, k, axes=(0, 1))
         return _jitter(image, self.rng, *self.intensity), np.ascontiguousarray(label, dtype=np.int64)
+
+
+def apply_boundary_uncertainty_augmentation(image, pseudo, confidence, boundary_radius=2,
+                                             boundary_emphasis=1.5, target_noise_std=.06,
+                                             target_intensity_scale=.20):
+    """Perturb aligned BCHW or BCHWD intensities using the foreground morphological gradient."""
+    if image.ndim not in (4, 5) or boundary_radius < 0:
+        raise ValueError("Expected BCHW or BCHWD input and nonnegative boundary radius")
+    pool = F.max_pool2d if image.ndim == 4 else F.max_pool3d
+    fg = (pseudo > 0).float().unsqueeze(1)
+    kernel = 2 * boundary_radius + 1
+    band = pool(fg, kernel, 1, boundary_radius) + pool(-fg, kernel, 1, boundary_radius)
+    strength = (1 - confidence.detach().float().unsqueeze(1)) * (1 + boundary_emphasis * band)
+    # Share the gain across the context channels, keeping neighboring slices aligned.
+    gain = torch.empty_like(strength).uniform_(-target_intensity_scale, target_intensity_scale)
+    image = image.float()
+    noise = torch.randn_like(image) * target_noise_std
+    return (image + strength * (gain * image + noise)).clamp(0, 1)
