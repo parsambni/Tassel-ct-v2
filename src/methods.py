@@ -1,4 +1,4 @@
-"""EMA-based fixed-threshold Mean Teacher and bidirectional copy-paste."""
+"""Semi-supervised segmentation objectives for axial and volumetric patches."""
 
 from copy import deepcopy
 import math
@@ -7,6 +7,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+from .models import build_model
 from .augment import StrongIntensityAugmentation, StrongIntensityAugmentation3D
 from .losses import masked_pseudo_dice_ce_loss, probability_consistency_loss, sigmoid_rampup
 
@@ -61,14 +62,27 @@ def generate_cutmix_mask(shape, ratio_range=(.3, .6), device="cpu"):
     return mask
 
 
-class _TeacherMethod(nn.Module):
+class _SSLMethod(nn.Module):
     def __init__(self, cfg, model, sup_loss_fn, device):
         super().__init__()
         self.options = cfg["ssl"]
         self.student = model.to(device)
-        self.ema = EMAModel(model, self.options["ema_decay"])
         self.sup_loss = sup_loss_fn
         self.weights = cfg.get("loss", {}).get("deep_supervision_weights", [1., .5, .25])
+
+    def inputs(self, labeled, unlabeled):
+        device = next(self.student.parameters()).device
+        return (labeled["image"].to(device), labeled["label"].to(device),
+                unlabeled["image"].to(device))
+
+    def weight(self, epoch):
+        return self.options["lambda_u"] * sigmoid_rampup(epoch, self.options["rampup_epochs"])
+
+
+class _TeacherMethod(_SSLMethod):
+    def __init__(self, cfg, model, sup_loss_fn, device):
+        super().__init__(cfg, model, sup_loss_fn, device)
+        self.ema = EMAModel(self.student, self.options["ema_decay"])
 
     @torch.no_grad()
     def pseudo(self, images):
@@ -134,6 +148,125 @@ class BCPMethod(_TeacherMethod):
         return loss / sum(weights)
 
 
+def _main(outputs):
+    return outputs[0] if isinstance(outputs, tuple) else outputs
+
+
+class UAMTMethod(_TeacherMethod):
+    """Gate full-resolution consistency by entropy of the mean stochastic prediction."""
+
+    @torch.no_grad()
+    def mc_prediction(self, images):
+        teacher = self.ema.teacher.eval()
+        passes = self.options["mc_passes"]
+        if passes < 1:
+            raise ValueError("mc_passes must be positive")
+        for layer in teacher.modules():
+            if isinstance(layer, (nn.Dropout, nn.Dropout2d, nn.Dropout3d)):
+                layer.train()
+        try:
+            total = 0
+            for _ in range(passes):
+                total = total + teacher(images).float().softmax(1)
+            mean = total / passes
+        finally:
+            teacher.eval()
+        entropy = -(mean * (mean + 1e-8).log()).sum(1) / math.log(mean.shape[1])
+        return mean, entropy
+
+    def forward(self, labeled, unlabeled, epoch):
+        x, y, u = self.inputs(labeled, unlabeled)
+        mean, entropy = self.mc_prediction(u)
+        start = self.options["uncertainty_threshold_start"]
+        end = self.options["uncertainty_threshold_end"]
+        ramp = sigmoid_rampup(epoch, self.options["rampup_epochs"])
+        valid = entropy < start + (end - start) * ramp
+        supervised = self.sup_loss(self.student(x), y)
+        prob = _main(self.student(u)).float().softmax(1)
+        error = (prob - mean).square().mean(1)
+        consistency = (error * valid).sum() / valid.sum().clamp_min(1)
+        return supervised + self.weight(epoch) * consistency
+
+
+class CPSMethod(_SSLMethod):
+    """Two independently initialized networks exchange detached hard labels."""
+
+    def __init__(self, cfg, model, sup_loss_fn, device):
+        super().__init__(cfg, model, sup_loss_fn, device)
+        # Initialize on CPU without disturbing the primary model's RNG stream.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(cfg.get("seed", 42) + 1)
+            self.model_b = build_model(cfg).to(device)
+
+    @property
+    def model_a(self):
+        return self.student
+
+    def forward(self, labeled, unlabeled, epoch):
+        x, y, u = self.inputs(labeled, unlabeled)
+        supervised = self.sup_loss(self.model_a(x), y) + self.sup_loss(self.model_b(x), y)
+        a, b = _main(self.model_a(u)), _main(self.model_b(u))
+        valid = torch.ones_like(a[:, 0], dtype=torch.bool)
+
+        def cross(logits, other):
+            return masked_pseudo_dice_ce_loss(logits, other.detach().argmax(1), valid,
+                                              self.options["pseudo_dice_weight"],
+                                              self.options["pseudo_ce_weight"])
+
+        return supervised + self.weight(epoch) * (cross(a, b) + cross(b, a))
+
+
+class MCNetMethod(_SSLMethod):
+    """Two decoder branches exchange temperature-sharpened soft targets."""
+
+    def forward(self, labeled, unlabeled, epoch):
+        x, y, u = self.inputs(labeled, unlabeled)
+        first, second = self.student(x)
+        supervised = .5 * (self.sup_loss(first, y) + self.sup_loss(second, y))
+        a, b = (_main(branch).float() for branch in self.student(u))
+        temperature = self.options["temperature"]
+        if temperature <= 0:
+            raise ValueError("temperature must be positive")
+
+        def mutual(logits, other):
+            # softmax(logits / T) equals normalized softmax(logits) ** (1/T).
+            target = (other.detach() / temperature).softmax(1)
+            return F.mse_loss(logits.softmax(1), target)
+
+        return supervised + self.weight(epoch) * .5 * (mutual(a, b) + mutual(b, a))
+
+
+class URPCMethod(_SSLMethod):
+    """Uncertainty-rectified agreement across three deep-supervision scales."""
+
+    def forward(self, labeled, unlabeled, epoch):
+        x, y, u = self.inputs(labeled, unlabeled)
+        supervised = self.sup_loss(self.student(x), y)
+        main, aux = self.student(u)
+        mode = "trilinear" if main.ndim == 5 else "bilinear"
+        probs = [main.float().softmax(1)]
+        for logits in aux:
+            probs.append(F.interpolate(logits.float(), size=main.shape[2:], mode=mode,
+                                       align_corners=False).softmax(1))
+        avg = sum(probs) / len(probs)
+        eps = self.options["eps"]
+        log_avg = avg.clamp_min(eps).log()
+        consistency = 0
+        for p in probs:
+            kl = (p * (p.clamp_min(eps).log() - log_avg)).sum(1).clamp_min(0)
+            mse = (p - avg).square().mean(1)
+            consistency = consistency + (torch.exp(-kl) * mse + kl).mean()
+        return supervised + self.weight(epoch) * consistency / len(probs)
+
+
+SSL_METHODS = {"mt": MeanTeacherMethod, "bcp": BCPMethod, "uamt": UAMTMethod,
+               "cps": CPSMethod, "mcnet": MCNetMethod, "urpc": URPCMethod}
+
+
 def build_ssl_method(cfg, model, sup_loss_fn, device):
-    methods = {"mt": MeanTeacherMethod, "bcp": BCPMethod}
-    return methods[cfg["method"]](cfg, model, sup_loss_fn, device)
+    name = cfg["method"]
+    if (name == "mcnet") != getattr(model, "multi_decoder", False):
+        raise ValueError("Only MC-Net requires model.multi_decoder=true")
+    if name == "urpc" and not model.deep_supervision:
+        raise ValueError("URPC requires deep supervision")
+    return SSL_METHODS[name](cfg, model, sup_loss_fn, device)

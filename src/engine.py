@@ -21,7 +21,7 @@ def foreground_dice_counts(prediction, target):
 
 
 class SupervisedEngine:
-    def __init__(self, model, criterion, cfg, device, output_dir):
+    def __init__(self, model, criterion, cfg, device, output_dir, *, secondary=None):
         self.device = torch.device(device)
         self.model = model.to(self.device)
         self.criterion = criterion.to(self.device)
@@ -38,7 +38,10 @@ class SupervisedEngine:
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.amp)
         if train["optimizer"] != "adamw":
             raise ValueError("Expected adamw")
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=train["lr"],
+        self.trainable = list(self.model.parameters())
+        if secondary is not None:
+            self.trainable.extend(secondary.parameters())
+        self.optimizer = torch.optim.AdamW(self.trainable, lr=train["lr"],
                                            weight_decay=train["weight_decay"])
         if train["scheduler"] == "poly":
             self.scheduler = torch.optim.lr_scheduler.PolynomialLR(
@@ -51,7 +54,10 @@ class SupervisedEngine:
 
     def _training_loss(self, batch):
         logits = self.model(batch["image"].to(self.device))
-        return self.criterion(logits, batch["label"].to(self.device))
+        target = batch["label"].to(self.device)
+        if getattr(self.model, "multi_decoder", False):
+            return .5 * sum(self.criterion(branch, target) for branch in logits)
+        return self.criterion(logits, target)
 
     def _training_batches(self, loader):
         return loader
@@ -79,7 +85,7 @@ class SupervisedEngine:
                 if training:
                     self.scaler.scale(loss).backward()
                     self.scaler.unscale_(self.optimizer)
-                    clip_grad_norm_(self.model.parameters(), self.clip)
+                    clip_grad_norm_(self.trainable, self.clip)
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 else:
@@ -199,21 +205,28 @@ class SSLEngine(SupervisedEngine):
     """Run one pass over the longer stream, restarting the shorter without caching batches."""
 
     def __init__(self, model, criterion, cfg, device, output_dir, unlabeled_loader):
-        super().__init__(model, criterion, cfg, device, output_dir)
         from .methods import build_ssl_method
 
         self.unlabeled_loader = unlabeled_loader
-        self.method = build_ssl_method(cfg, self.model, self.criterion, self.device)
+        self.method = build_ssl_method(cfg, model, criterion, device)
+        self.secondary = getattr(self.method, "model_b", None)
+        self.ema = getattr(self.method, "ema", None)
+        super().__init__(model, criterion, cfg, device, output_dir, secondary=self.secondary)
         # GradScaler skips optimizer.step on overflow, so this hook also skips EMA.
-        self.optimizer.register_step_post_hook(self._update_teacher)
+        if self.ema is not None:
+            self.optimizer.register_step_post_hook(self._update_teacher)
 
     def _update_teacher(self, optimizer, args, kwargs):
         self.method.ema.update(self.model)
 
     def _validation_model(self):
-        return self.method.ema if self.cfg["ssl"]["eval_teacher"] else self.model
+        if self.ema is not None and self.cfg["ssl"].get("eval_teacher", True):
+            return self.ema
+        return self.model
 
     def _training_batches(self, loader):
+        if self.secondary is not None:
+            self.secondary.train()
         other = self.unlabeled_loader
         if not len(loader) or not len(other):
             raise ValueError("SSL requires both labeled and unlabeled batches")
@@ -238,14 +251,20 @@ class SSLEngine(SupervisedEngine):
 
     def _model_state(self):
         student = self.model.state_dict()
-        return dict(model=student, model_state_dict=student,
-                    teacher_state_dict=self.method.ema.teacher.state_dict(),
-                    ema_step=self.method.ema.step)
+        state = dict(model=student, model_state_dict=student)
+        if self.ema is not None:
+            state.update(teacher_state_dict=self.ema.teacher.state_dict(), ema_step=self.ema.step)
+        if self.secondary is not None:
+            state["model_b_state_dict"] = self.secondary.state_dict()
+        return state
 
     def _restore_models(self, state):
         self.model.load_state_dict(state["model_state_dict"])
-        self.method.ema.teacher.load_state_dict(state["teacher_state_dict"])
-        self.method.ema.step = state["ema_step"]
+        if self.ema is not None:
+            self.ema.teacher.load_state_dict(state["teacher_state_dict"])
+            self.ema.step = state["ema_step"]
+        if self.secondary is not None:
+            self.secondary.load_state_dict(state["model_b_state_dict"])
 
 
 def _window_starts(length, width, overlap):

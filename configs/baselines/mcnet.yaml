@@ -1,0 +1,10 @@
+inherits: ../supervised_3d.yaml
+method: mcnet
+model:
+  multi_decoder: true
+ssl:
+  lambda_u: 1.0
+  rampup_epochs: 20
+  temperature: 0.5
+train:
+  epochs: 80

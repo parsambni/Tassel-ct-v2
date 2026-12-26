@@ -19,6 +19,7 @@ from src.engine import SupervisedEngine, SSLEngine
 from copy import deepcopy
 from src.losses import build_supervised_loss
 from src.models import build_model
+from src.methods import SSL_METHODS
 
 
 def load_config(path):
@@ -104,8 +105,8 @@ def main():
         args.labeled_ratio = cfg.get("labeled_ratio", 1.)
     args.smoke = args.smoke or cfg.get("smoke", False)
     method = cfg.get("method", "supervised")
-    if method not in ("supervised", "mt", "bcp") or not 0 < args.labeled_ratio <= 1:
-        parser.error("Expected supervised, mt or bcp and labeled ratio in (0, 1]")
+    if method not in ("supervised", *SSL_METHODS) or not 0 < args.labeled_ratio <= 1:
+        parser.error("Expected a supported training method and labeled ratio in (0, 1]")
     ssl = method != "supervised" and args.labeled_ratio < 1.
     try:
         device = select_device(args.device)
@@ -194,7 +195,7 @@ def main():
         unlabeled_loader = DataLoader(unlabeled, batch_size=data["batch_size"], shuffle=True,
                                       num_workers=data["num_workers"], worker_init_fn=seed_worker)
         engine = SSLEngine(*engine_args, unlabeled_loader=unlabeled_loader)
-        print(f"method={method} unlabeled={len(unlabeled_ids)} eval_teacher={cfg['ssl']['eval_teacher']}")
+        print(f"method={method} unlabeled={len(unlabeled_ids)} eval_teacher={cfg['ssl'].get('eval_teacher', False)}")
         if args.smoke:
             print(f"unlabeled_ids={unlabeled_ids}")
     else:

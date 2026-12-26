@@ -1,0 +1,8 @@
+inherits: ../supervised_3d.yaml
+method: urpc
+ssl:
+  lambda_u: 1.0
+  rampup_epochs: 20
+  eps: 1.0e-6
+train:
+  epochs: 80

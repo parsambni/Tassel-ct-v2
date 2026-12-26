@@ -1,0 +1,14 @@
+inherits: ../supervised_3d.yaml
+method: uamt
+model:
+  dropout: 0.1
+ssl:
+  lambda_u: 1.0
+  rampup_epochs: 20
+  ema_decay: 0.99
+  mc_passes: 4
+  uncertainty_threshold_start: 0.75
+  uncertainty_threshold_end: 0.95
+  eval_teacher: true
+train:
+  epochs: 80

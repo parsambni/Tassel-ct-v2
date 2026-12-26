@@ -1,0 +1,9 @@
+inherits: ../supervised_3d.yaml
+method: cps
+ssl:
+  lambda_u: 1.0
+  rampup_epochs: 20
+  pseudo_dice_weight: 1.0
+  pseudo_ce_weight: 1.0
+train:
+  epochs: 80
