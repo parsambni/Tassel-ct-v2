@@ -332,7 +332,14 @@ class VolumeLRUCache:
         missing = [key for key in keys if key not in entry]
         if missing:
             with np.load(path, allow_pickle=False) as archive:
-                entry.update({key: archive[key] for key in missing})
+                # Current archives need no copy. Compact older, wider arrays on load.
+                for key in missing:
+                    array = archive[key]
+                    if key == "image":
+                        array = array.astype(np.float16, copy=False)
+                    elif key == "label":
+                        array = array.astype(np.uint8, copy=False)
+                    entry[key] = array
         if self.max_items:
             self._items[path] = entry
             self._items.move_to_end(path)

@@ -59,6 +59,21 @@ class FixedValidationPatches3D(_FixedValidation, PatchDataset3D):
     pass
 
 
+def select_device(requested):
+    """Pin this process to one visible CUDA device, or use the CPU."""
+    if requested == "auto":
+        requested = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(requested)
+    if device.type == "cuda":
+        index = device.index if device.index is not None else 0
+        if not torch.cuda.is_available() or index >= torch.cuda.device_count():
+            raise ValueError(f"Requested device cuda:{index} unavailable. "
+                             f"Visible GPUs: {torch.cuda.device_count()}")
+        torch.cuda.set_device(index)
+        device = torch.device("cuda", index)
+    return device
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
@@ -69,6 +84,8 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--run-name")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--device", default="auto",
+                        choices=("auto", "cpu", "cuda", "cuda:0", "cuda:1"))
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--splits-file", type=Path)
     parser.add_argument("--cache-patients", type=int)
@@ -87,8 +104,12 @@ def main():
     args.smoke = args.smoke or cfg.get("smoke", False)
     if cfg.get("method", "supervised") != "supervised" or not 0 < args.labeled_ratio <= 1:
         parser.error("Expected supervised mode and labeled ratio in (0, 1]")
+    try:
+        device = select_device(args.device)
+    except ValueError as exc:
+        parser.error(str(exc))
+    cfg["device"] = str(device)
     torch.manual_seed(args.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cpu":
         torch.set_num_threads(min(4, torch.get_num_threads()))
     data, train = cfg["data"], cfg["train"]
@@ -125,7 +146,7 @@ def main():
         parser.error("Epochs and batch size must be positive")
     cfg.update(labeled_ratio=args.labeled_ratio, seed=args.seed, train_ids=train_ids, val_ids=val_ids, smoke=args.smoke)
     name = args.run_name or datetime.now().strftime(
-        ("smoke" if args.smoke else "supervised") + "_%Y%m%d_%H%M%S")
+        ("smoke" if args.smoke else "supervised") + "_%Y%m%d_%H%M%S_%f")
     output = ROOT / train["output_dir"] / name
     if args.resume and not args.run_name:
         output = (args.output_dir / args.resume.parent.name if args.output_dir

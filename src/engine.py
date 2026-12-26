@@ -3,6 +3,7 @@
 import csv
 from itertools import product
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -140,6 +141,7 @@ class SupervisedEngine:
         mode = "a" if self.epoch else "x"
         with (self.output / "metrics.csv").open(mode, newline="", encoding="utf-8") as log:
             for epoch in range(self.epoch + 1, self.epochs + 1):
+                started = perf_counter()
                 # Epoch-specific streams avoid replaying epoch one on a restart.
                 seed = self.cfg.get("seed", 42) + epoch - 1
                 torch.manual_seed(seed)
@@ -169,7 +171,8 @@ class SupervisedEngine:
                     self._save("best.pt", row)
                 self._save("last.pt", row)
                 print(" ".join(f"{k}={v:.6g}" if v is not None else f"{k}=NA"
-                               for k, v in row.items()), flush=True)
+                               for k, v in row.items()),
+                      f"epoch_sec={perf_counter() - started:.3f}", flush=True)
 
 
 def _window_starts(length, width, overlap):

@@ -77,7 +77,18 @@ def run_preprocess(args):
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     root = args.data_root or ROOT / config["dataset"]["data_root"]
     cache = ROOT / config["dataset"]["cache_dir"]
-    patients = data.discover_msd_patients(root)[:args.limit]
+    patients = data.discover_msd_patients(root)
+    if args.splits_file:
+        config["dataset"]["splits_file"] = str(args.splits_file.resolve())
+    if args.splits:
+        path = ROOT / config["dataset"].get("splits_file", SPLITS)
+        splits = data.load_splits(path)
+        selected = {pid for name in args.splits for pid in splits[name]}
+        missing = selected.difference(p["patient_id"] for p in patients)
+        if missing:
+            raise ValueError(f"Split patients missing from dataset: {sorted(missing)}")
+        patients = [p for p in patients if p["patient_id"] in selected]
+    patients = patients[:args.limit]
     ids = [p["patient_id"] for p in patients]
     start = perf_counter()
     manifest = data.preprocess_dataset(root, cache, config, ids, args.overwrite)
@@ -106,9 +117,15 @@ def main():
     mode.add_argument("--preprocess", action="store_true")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/base.yaml")
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
+                        help="Preprocess only these partitions, before applying --limit")
+    parser.add_argument("--splits-file", type=Path,
+                        help="Override the configured split file (default splits/task08_v2.json)")
     parser.add_argument("--sanity-viz", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+    if (args.splits or args.splits_file) and not args.preprocess:
+        parser.error("--splits and --splits-file require --preprocess")
     if args.preprocess:
         if args.limit is not None and args.limit < 1:
             parser.error("--limit must be positive")
