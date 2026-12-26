@@ -113,3 +113,116 @@ def component_size_stratification(pred_vol, target_vol, small_max=100, medium_ma
                 count=count, detected=detected, detection_rate=detected / count if count else np.nan,
                 mean_component_recall=float((hits[selected] / size[selected]).mean()) if count else np.nan)
     return result
+
+
+
+def validate_postprocess_params(params):
+    """Validate frozen settings, allowing omitted filters to be disabled."""
+    defaults = dict(min_size_c1=0, min_size_c2=0, keep_largest_k_c2=None)
+    if not isinstance(params, dict) or params.keys() - defaults.keys():
+        raise ValueError("Unknown postprocessing parameters")
+    for key, value in params.items():
+        if key == "keep_largest_k_c2" and value is None:
+            continue
+        if type(value) is not int or value < int(key == "keep_largest_k_c2"):
+            raise ValueError(f"Invalid {key}: {value}")
+    return {**defaults, **params}
+
+
+def _rank_components(mask):
+    """Return 26-connected labels and IDs ordered by decreasing size, then scan order."""
+    labels, n = ndi.label(mask, structure=np.ones((3, 3, 3), dtype=bool))
+    sizes = np.bincount(labels.ravel(), minlength=n + 1)
+    ids = np.argsort(-sizes[1:], kind="stable") + 1
+    return labels, ids, sizes[ids]
+
+
+def _retained_count(sizes, minimum, k):
+    count = int(np.count_nonzero(sizes >= minimum))
+    return count if k is None else min(k, count)
+
+
+def _retained_mask(labels, ids, count):
+    keep = np.zeros(len(ids) + 1, dtype=bool)
+    keep[ids[:count]] = True
+    return keep[labels]
+
+
+def postprocess_prediction(pred_vol, params):
+    """Filter each class independently, preserving the original prediction."""
+    params = validate_postprocess_params(params)
+    if pred_vol.ndim != 3:
+        raise ValueError("Expected HWD prediction")
+    result = pred_vol.copy()
+    for c in (1, 2):
+        minimum = params[f"min_size_c{c}"]
+        k = params["keep_largest_k_c2"] if c == 2 else None
+        if minimum <= 1 and k is None:
+            continue
+        mask = pred_vol == c
+        labels, ids, sizes = _rank_components(mask)
+        count = _retained_count(sizes, minimum, k)
+        result[mask & ~_retained_mask(labels, ids, count)] = 0
+        del labels
+    return result
+
+
+def _class_scores(pred, truth, spacing, settings, distance):
+    """Compute scores for every distinct retained prefix with one component labeling."""
+    labels, ids, sizes = _rank_components(pred)
+    hits = np.bincount(labels[truth], minlength=len(ids) + 1)[ids]
+    mass = np.r_[0, sizes.cumsum()] + np.count_nonzero(truth)
+    overlap = np.r_[0, hits.cumsum()]
+    cache, scores = {}, {}
+    for setting in settings:
+        n = _retained_count(sizes, *setting)
+        if n not in cache:
+            if distance:
+                mask = _retained_mask(labels, ids, n)
+                cache[n] = compute_surface_distances(mask, truth, spacing)["hd95_mm"]
+            else:
+                cache[n] = 2 * overlap[n] / mass[n] if mass[n] else np.nan
+        scores[setting] = cache[n]
+    return scores
+
+
+def _mean(values):
+    valid = [float(x) for x in values if x is not None and np.isfinite(x)]
+    return sum(valid) / len(valid) if valid else None
+
+
+def tune_postprocess(load_cases):
+    """Replay a callable yielding (prediction, target, spacing) from validation cache.
+
+    Only score class settings independently. Combine their scalar scores per
+    patient before averaging, so absent classes follow compute_patient_metrics.
+    """
+    grid = [(a, b, k) for k in (None, 1, 2, 3, 5) for a in (0, 10, 25, 50, 100)
+            for b in (0, 50, 100, 250, 500, 1000)]
+
+    def evaluate(keys, distance=False):
+        results = {key: [] for key in keys}
+        first = {(a, None) for a, _, _ in keys}
+        second = {(b, k) for _, b, k in keys}
+        for pred, target, spacing in load_cases():
+            c1 = _class_scores(pred == 1, target == 1, spacing, first, distance)
+            c2 = _class_scores(pred == 2, target == 2, spacing, second, distance)
+            for a, b, k in keys:
+                results[a, b, k].append(_mean([c1[a, None], c2[b, k]]))
+        return {key: _mean(values) for key, values in results.items()}
+
+    dice = evaluate(grid)
+    best = max((v for v in dice.values() if v is not None), default=None)
+    if best is None:
+        raise ValueError("No defined validation foreground Dice")
+    tied = [key for key in grid if dice[key] == best]
+    hd = evaluate(tied, distance=True)
+    winner = min(tied, key=lambda key: hd[key] if hd[key] is not None else np.inf)
+
+    def params(key):
+        return dict(min_size_c1=key[0], min_size_c2=key[1], keep_largest_k_c2=key[2])
+
+    return params(winner), [
+        dict(**params(key), mean_fg_dice=dice[key], mean_fg_hd95_mm=hd.get(key),
+             hd95_evaluated=key in hd) for key in grid
+    ]

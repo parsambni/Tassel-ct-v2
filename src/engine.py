@@ -177,11 +177,26 @@ def _window_starts(length, width, overlap):
     return [*range(0, length - width, step), length - width]
 
 
+def _flip_views(mode, enabled, spatial_dims):
+    """Width is axis 3 for both BCHW and BCHWD tensors."""
+    if mode is None:
+        mode = "all" if enabled else "none"
+    if mode not in ("none", "lr", "all"):
+        raise ValueError("Expected TTA mode none, lr or all")
+    if mode == "lr":
+        return [(), (3,)]
+    views = [()]
+    if mode == "all":
+        for axis in range(2, 2 + spatial_dims):
+            views += [dims + (axis,) for dims in views]
+    return views
+
+
 @torch.inference_mode()
 def sliding_window_predict_volume(model, image_vol, patch_size=(256, 256), slice_context=5,
                                   overlap=.5, num_classes=3, batch_size=8, device="cpu",
                                   use_amp=False, tta_flips=False, gaussian_sigma_scale=.125,
-                                  return_probs=True):
+                                  return_probs=True, tta_mode=None):
     """Blend axial probabilities. Return HWD labels and optional float32 CHWD probabilities."""
     if not 0 <= overlap < 1 or gaussian_sigma_scale <= 0 or batch_size < 1:
         raise ValueError("Invalid overlap, sigma or batch size")
@@ -200,7 +215,7 @@ def sliding_window_predict_volume(model, image_vol, patch_size=(256, 256), slice
     for i, j in tiles:
         norm[i:i+ph, j:j+pw] += weight
     device = torch.device(device)
-    flips = [(), (-1,), (-2,), (-2, -1)] if tta_flips else [()]
+    flips = _flip_views(tta_mode, tta_flips, 2)
     pred = np.empty((h, w, depth), dtype=np.uint8)
     probs = np.empty((num_classes, h, w, depth), np.float32) if return_probs else None
     context = np.arange(slice_context) - slice_context // 2
@@ -242,7 +257,7 @@ def sliding_window_predict_volume(model, image_vol, patch_size=(256, 256), slice
 def sliding_window_predict_volume_3d(model, image_vol, patch_size=(128, 128, 48),
                                      overlap=.5, num_classes=3, batch_size=1, device="cpu",
                                      use_amp=False, tta_flips=False, gaussian_sigma_scale=.125,
-                                     return_probs=True):
+                                     return_probs=True, tta_mode=None):
     """Blend Gaussian-weighted CHWD probabilities on a padded HWD grid."""
     if (len(patch_size) != 3 or min(patch_size) < 1 or image_vol.ndim != 3
             or min(image_vol.shape) < 1 or batch_size < 1 or not 0 <= overlap < 1
@@ -265,10 +280,7 @@ def sliding_window_predict_volume_3d(model, image_vol, patch_size=(128, 128, 48)
              for start in product(*starts)]
     norm = np.zeros(image.shape, dtype=np.float32)
     scores = np.zeros((num_classes, *image.shape), dtype=np.float32)
-    flips = [()]
-    if tta_flips:
-        for axis in (2, 3, 4):
-            flips += [dims + (axis,) for dims in flips]
+    flips = _flip_views(tta_mode, tta_flips, 3)
     training = model.training
     model.eval()
     try:
