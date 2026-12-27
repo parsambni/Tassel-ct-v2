@@ -226,3 +226,54 @@ def tune_postprocess(load_cases):
         dict(**params(key), mean_fg_dice=dice[key], mean_fg_hd95_mm=hd.get(key),
              hd95_evaluated=key in hd) for key in grid
     ]
+
+
+def bootstrap_ci(values, n_resamples=5000, ci=0.95, seed=42):
+    """Finite-sample mean, sample SD and percentile bootstrap interval of the mean."""
+    if not 0 < ci < 1 or n_resamples < 1:
+        raise ValueError("Expected 0 < ci < 1 and positive n_resamples")
+    x = np.asarray(values, dtype=float).ravel()
+    x = x[np.isfinite(x)]
+    if not x.size:
+        return (np.nan,) * 4
+    if x.size == 1:
+        return x[0], np.nan, x[0], x[0]
+    rng = np.random.default_rng(seed)
+    means = np.empty(n_resamples)
+    for start in range(0, n_resamples, 256):
+        block = means[start:start + 256]
+        block[:] = rng.choice(x, size=(len(block), len(x))).mean(axis=1)
+    tail = (1 - ci) / 2
+    low, high = np.quantile(means, [tail, 1 - tail])
+    return x.mean(), x.std(ddof=1), low, high
+
+
+def paired_significance_test(vals_a, vals_b):
+    """Two-sided matched tests and Cohen's dz for A minus B. Stars use raw Wilcoxon p."""
+    from scipy.stats import ttest_rel, wilcoxon
+
+    a, b = (np.asarray(x, dtype=float).ravel() for x in (vals_a, vals_b))
+    if a.shape != b.shape:
+        raise ValueError("Paired samples must have equal lengths")
+    valid = np.isfinite(a) & np.isfinite(b)
+    a, b = a[valid], b[valid]
+    diff = a - b
+    n = len(diff)
+    mean = diff.mean() if n else np.nan
+    t = tp = w = wp = effect = np.nan
+    if n and not diff.any():
+        t, tp, w, wp, effect = 0., 1., 0., 1., 0.
+    elif n >= 2:
+        sd = diff.std(ddof=1)
+        if sd <= 16 * np.finfo(float).eps * np.max(np.abs(diff)):
+            # Constant nonzero differences have a limiting t statistic, undefined dz.
+            t, tp = np.copysign(np.inf, mean), 0.
+        else:
+            t, tp = ttest_rel(a, b)
+            effect = mean / sd
+        # Exclude zero differences under the Wilcoxon signed-rank convention.
+        nonzero = diff[diff != 0]
+        w, wp = wilcoxon(nonzero) if len(nonzero) > 1 else (0., 1.)
+    marker = "***" if wp < .001 else "**" if wp < .01 else "*" if wp < .05 else "ns"
+    return dict(n=n, diff_mean=mean, t_stat=t, t_pvalue=tp, w_stat=w, w_pvalue=wp,
+                cohens_d=effect, significance=marker)
