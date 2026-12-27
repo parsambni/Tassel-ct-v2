@@ -82,6 +82,8 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--labeled-ratio", type=float)
     parser.add_argument("--epochs", type=int)
+    parser.add_argument("--steps-per-epoch", type=int,
+                        help="Successful optimizer updates per epoch (overrides YAML and smoke defaults)")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--run-name")
@@ -122,6 +124,9 @@ def main():
         if is_3d and device.type == "cpu":
             data["patch_size_3d"] = [48, 48, 24]
         train["epochs"] = 2
+        # Fresh smoke checks use tiny loader lengths. Keep a saved smoke budget on resume.
+        if not args.resume or args.config:
+            train["steps_per_epoch"] = None
         data.update(batch_size=2, patches_per_patient=2, num_workers=0)
     for key in ("cache_dir", "splits_file"):
         override = getattr(args, key)
@@ -136,6 +141,10 @@ def main():
         parser.error("Cache and workers must be nonnegative, LR must be positive")
     if args.epochs is not None:
         train["epochs"] = args.epochs
+    if args.steps_per_epoch is not None:
+        if args.steps_per_epoch < 1:
+            parser.error("--steps-per-epoch must be positive")
+        train["steps_per_epoch"] = args.steps_per_epoch
     if args.batch_size is not None:
         data["batch_size"] = args.batch_size
     if args.output_dir:

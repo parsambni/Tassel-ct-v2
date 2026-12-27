@@ -13,3 +13,4 @@ ssl:
   unlabeled_alpha: 0.5
 train:
   epochs: 80
+  steps_per_epoch: 150

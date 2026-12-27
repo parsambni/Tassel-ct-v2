@@ -1,7 +1,7 @@
 """Supervised and semi-supervised patch training and foreground-only checkpoint selection."""
 
 import csv
-from itertools import product
+from itertools import islice, product
 from pathlib import Path
 from time import perf_counter
 
@@ -20,13 +20,32 @@ def foreground_dice_counts(prediction, target):
     return torch.stack(result)
 
 
+def _repeat_batches(loader):
+    """Restart the sampler on exhaustion without retaining any previous batches."""
+    while True:
+        batches = iter(loader)
+        first = next(batches, None)
+        if first is None:
+            raise ValueError("Cannot cycle an empty training loader")
+        yield first
+        del first
+        yield from batches
+
+
 class SupervisedEngine:
-    def __init__(self, model, criterion, cfg, device, output_dir, *, secondary=None):
+    def __init__(self, model, criterion, cfg, device, output_dir, *, secondary=None, steps_per_epoch: int | None = None):
         self.device = torch.device(device)
         self.model = model.to(self.device)
         self.criterion = criterion.to(self.device)
         self.cfg = cfg
         train = cfg["train"]
+        if steps_per_epoch is not None:
+            train["steps_per_epoch"] = steps_per_epoch
+        self.steps_per_epoch = train.get("steps_per_epoch")
+        if self.steps_per_epoch is not None and (
+                type(self.steps_per_epoch) is not int or self.steps_per_epoch < 1):
+            raise ValueError("steps_per_epoch must be a positive integer or None")
+        self.steps = 0
         self.output = Path(output_dir)
         self.output.mkdir(parents=True, exist_ok=True)
         self.epochs = train["epochs"]
@@ -43,6 +62,7 @@ class SupervisedEngine:
             self.trainable.extend(secondary.parameters())
         self.optimizer = torch.optim.AdamW(self.trainable, lr=train["lr"],
                                            weight_decay=train["weight_decay"])
+        self.optimizer.register_step_post_hook(self._count_step)
         if train["scheduler"] == "poly":
             self.scheduler = torch.optim.lr_scheduler.PolynomialLR(
                 self.optimizer, total_iters=self.epochs, power=.9)
@@ -59,8 +79,17 @@ class SupervisedEngine:
             return .5 * sum(self.criterion(branch, target) for branch in logits)
         return self.criterion(logits, target)
 
+    def _count_step(self, optimizer, args, kwargs):
+        # GradScaler skips optimizer.step on overflow.
+        self.steps += 1
+
     def _training_batches(self, loader):
-        return loader
+        if self.steps_per_epoch is None:
+            yield from loader
+            return
+        batches = _repeat_batches(loader)
+        while self.steps < self.steps_per_epoch:
+            yield next(batches)
 
     def _validation_model(self):
         return self.model
@@ -70,6 +99,9 @@ class SupervisedEngine:
         total = torch.zeros((), device=self.device)
         counts = torch.zeros((2, 2), device=self.device, dtype=torch.long)
         n = 0
+        if training:
+            self.steps = 0
+            skipped = 0
         batches = self._training_batches(loader) if training else loader
         for batch in batches:
             if training:
@@ -86,8 +118,15 @@ class SupervisedEngine:
                     self.scaler.scale(loss).backward()
                     self.scaler.unscale_(self.optimizer)
                     clip_grad_norm_(self.trainable, self.clip)
+                    previous_steps = self.steps
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
+                    if self.steps_per_epoch is not None and self.steps == previous_steps:
+                        skipped += 1
+                        if skipped >= 32 or not loss.isfinite():
+                            raise FloatingPointError("Unable to complete optimizer step under AMP")
+                        continue
+                    skipped = 0
                 else:
                     counts += foreground_dice_counts(outputs.argmax(1), y)
             size = len(batch["image"])
@@ -141,6 +180,9 @@ class SupervisedEngine:
         by_epoch = {int(r["epoch"]): r for r in rows if 0 < int(r["epoch"]) <= self.epoch}
         by_epoch[self.epoch] = state["metrics"]
         self.history = [by_epoch[i] for i in sorted(by_epoch)]
+        # Pre-budget checkpoints do not contain measured step counts.
+        for row in self.history:
+            row.setdefault("steps", None)
         tmp = self.output / "metrics.csv.tmp"
         with tmp.open("w", newline="", encoding="utf-8") as log:
             writer = csv.DictWriter(log, fieldnames=list(state["metrics"]))
@@ -188,6 +230,7 @@ class SupervisedEngine:
                            val_dice_c1=scores[0], val_dice_c2=scores[1], val_dice_mean=mean)
                 row.update({key: (value / self.diagnostic_steps).item()
                             for key, value in self.diagnostic_sums.items()})
+                row["steps"] = self.steps
                 writer = csv.DictWriter(log, fieldnames=list(row))
                 if epoch == 1:
                     writer.writeheader()
@@ -206,16 +249,18 @@ class SupervisedEngine:
 
 
 class SSLEngine(SupervisedEngine):
-    """Run one pass over the longer stream, restarting the shorter without caching batches."""
+    """Pair independent training streams for a fixed budget or one pass over the longer stream."""
 
-    def __init__(self, model, criterion, cfg, device, output_dir, unlabeled_loader):
+    def __init__(self, model, criterion, cfg, device, output_dir, unlabeled_loader, *,
+                 steps_per_epoch: int | None = None):
         from .methods import build_ssl_method
 
         self.unlabeled_loader = unlabeled_loader
         self.method = build_ssl_method(cfg, model, criterion, device)
         self.secondary = getattr(self.method, "model_b", None)
         self.ema = getattr(self.method, "ema", None)
-        super().__init__(model, criterion, cfg, device, output_dir, secondary=self.secondary)
+        super().__init__(model, criterion, cfg, device, output_dir, secondary=self.secondary,
+                         steps_per_epoch=steps_per_epoch)
         # GradScaler skips optimizer.step on overflow, so this hook also skips EMA.
         if self.ema is not None:
             self.optimizer.register_step_post_hook(self._update_teacher)
@@ -235,19 +280,19 @@ class SSLEngine(SupervisedEngine):
         if not len(loader) or not len(other):
             raise ValueError("SSL requires both labeled and unlabeled batches")
         seed = self.cfg.get("seed", 42) + self.epoch
-        other.dataset.rng = np.random.default_rng(seed + 10000)
-        if other.dataset.transform is not None:
+        if hasattr(other.dataset, "rng"):
+            other.dataset.rng = np.random.default_rng(seed + 10000)
+        if getattr(other.dataset, "transform", None) is not None:
             other.dataset.transform.rng = np.random.default_rng(seed + 20000)
         if hasattr(self.method, "strong"):
             self.method.strong.rng = np.random.default_rng(seed + 30000)
 
-        def repeat(source):
-            while True:
-                yield from source
-
-        labeled, unlabeled = repeat(loader), repeat(other)
-        for _ in range(max(len(loader), len(other))):
-            batch = next(labeled)
+        unlabeled = _repeat_batches(other)
+        if self.steps_per_epoch is None:
+            labeled = islice(_repeat_batches(loader), max(len(loader), len(other)))
+        else:
+            labeled = super()._training_batches(loader)
+        for batch in labeled:
             yield {**batch, "unlabeled_image": next(unlabeled)["image"]}
 
     def _training_loss(self, batch):

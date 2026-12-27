@@ -6,3 +6,4 @@ ssl:
   eps: 1.0e-6
 train:
   epochs: 80
+  steps_per_epoch: 150

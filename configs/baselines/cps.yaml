@@ -7,3 +7,4 @@ ssl:
   pseudo_ce_weight: 1.0
 train:
   epochs: 80
+  steps_per_epoch: 150

@@ -2,6 +2,7 @@ inherits: supervised_3d.yaml
 method: tassel_v2
 train:
   epochs: 80
+  steps_per_epoch: 150
 ssl:
   ema_decay: 0.99
   lambda_u: 1.0
@@ -15,7 +16,7 @@ ssl:
 
   fixed_threshold: 0.85
   thresh_ema: 0.99
-  thresh_min: 0.55
+  thresh_min: 0.65
   thresh_max: 0.95
 
   bg_pseudo_weight: 0.25

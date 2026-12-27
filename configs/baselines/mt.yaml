@@ -11,3 +11,4 @@ ssl:
   eval_teacher: true
 train:
   epochs: 80
+  steps_per_epoch: 150

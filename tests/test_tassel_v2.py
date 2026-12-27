@@ -58,7 +58,7 @@ def test_ablation(level, shape):
         probs = torch.tensor([.96, .01, .03]).view(1, 3, *([1] * (len(shape)-2)))
         thresholds = method.update_thresholds(probs)
         assert thresholds[1] < thresholds[0]
-        torch.testing.assert_close(thresholds, torch.tensor([.95, .55, .55]))
+        torch.testing.assert_close(thresholds, torch.tensor([.95, .65, .65]))
     else:
         cfg_mt = train.load_config(ROOT / "configs/baselines/mt.yaml")
         cfg_mt["model"] = cfg["model"]
