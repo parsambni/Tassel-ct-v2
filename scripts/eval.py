@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.train import load_config
-from src.data import load_splits
+from src.data import load_external_ids, load_splits
 from src.engine import sliding_window_predict_volume, sliding_window_predict_volume_3d
 from src.metrics import (component_size_stratification, compute_patient_metrics,
                          postprocess_prediction, tune_postprocess, validate_postprocess_params)
@@ -111,7 +111,7 @@ def main():
                         help="Use student weights even when an EMA teacher is available")
     parser.add_argument("--ensemble-weights", type=float, nargs="+")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/base.yaml")
-    parser.add_argument("--split", choices=("val", "test"), default="val")
+    parser.add_argument("--split", choices=("val", "test", "external"), default="val")
     parser.add_argument("--confirm-final-test", action="store_true")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--limit", type=int)
@@ -147,10 +147,21 @@ def main():
         params = validate_postprocess_params(params)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
-    ids = load_splits(args.splits_file or ROOT / dataset["splits_file"])[args.split][:args.limit]
-    cache = args.cache_dir or ROOT / dataset["cache_dir"]
+    if args.split == "external":
+        ids = load_external_ids(args.splits_file or ROOT / "splits/external_ircadb.json")
+        cache = args.cache_dir or ROOT / "data_cache/external_preprocessed"
+    else:
+        ids = load_splits(args.splits_file or ROOT / dataset["splits_file"])[args.split]
+        cache = args.cache_dir or ROOT / dataset["cache_dir"]
+    ids = ids[:args.limit]
     path = cache / "manifest.json"
     manifest = json.loads(path.read_text()) if path.exists() else {}
+    if args.split == "external" and path.exists():
+        if any(pid not in manifest for pid in ids):
+            parser.error("External split contains IDs missing from the cache manifest")
+        if any(manifest[pid].get("source", {}).get("roi_policy") == "body_only"
+               and manifest[pid].get("cohort") != "external" for pid in ids):
+            parser.error("Use the external cache instead of the Task08 cache")
     selected = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(selected if args.device == "auto" else args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
@@ -176,7 +187,12 @@ def main():
                 yield stored["pred"], source["label"], spacing(pid)
 
     def score(pred, target, mm):
-        return (compute_patient_metrics(pred, target, mm),
+        metrics = compute_patient_metrics(pred, target, mm)
+        if args.split == "external" and not np.any(target == 2):
+            # Tumor Dice is conditional on tumor presence. Keep union and FP metrics intact.
+            metrics["c2_dice"] = np.nan
+            metrics["mean_fg_dice"] = metrics["c1_dice"]
+        return (metrics,
                 component_size_stratification(pred, target, settings["small_component_max_voxels"],
                                               settings["medium_component_max_voxels"]))
 

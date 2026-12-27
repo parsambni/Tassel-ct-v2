@@ -1,4 +1,4 @@
-"""Audit, split or preprocess Task08."""
+"""Audit, split or preprocess Task08 and prepare external NIfTI cohorts."""
 
 import argparse
 import json
@@ -115,6 +115,10 @@ def main():
     mode.add_argument("--audit-only", action="store_true")
     mode.add_argument("--make-splits", action="store_true")
     mode.add_argument("--preprocess", action="store_true")
+    mode.add_argument("--prepare-external", action="store_true")
+    parser.add_argument("--external-root", type=Path)
+    parser.add_argument("--external-cache-dir", type=Path, default=ROOT / "data_cache/external_preprocessed")
+    parser.add_argument("--external-splits-out", type=Path, default=ROOT / "splits/external_ircadb.json")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/base.yaml")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--splits", nargs="+", choices=("train", "val", "test"),
@@ -126,6 +130,17 @@ def main():
     args = parser.parse_args()
     if (args.splits or args.splits_file) and not args.preprocess:
         parser.error("--splits and --splits-file require --preprocess")
+    if args.prepare_external:
+        if not args.external_root:
+            parser.error("--prepare-external requires --external-root")
+        from scripts.train import load_config
+
+        config = load_config(args.config)
+        manifest = data.preprocess_external_dataset(
+            args.external_root, args.external_cache_dir, config, args.external_splits_out)
+        print(f"Prepared {len(manifest)} external patients in {args.external_cache_dir}")
+        print(f"External split: {args.external_splits_out}")
+        return
     if args.preprocess:
         if args.limit is not None and args.limit < 1:
             parser.error("--limit must be positive")

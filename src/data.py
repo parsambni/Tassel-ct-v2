@@ -15,22 +15,119 @@ from torch.utils.data import Dataset
 
 def discover_msd_patients(data_root):
     """Pair MSD training images and labels by ID, rejecting ambiguous pairs."""
+    root = Path(data_root)
+    return _paired_patients(root / "imagesTr", root / "labelsTr")
+
+
+def _paired_patients(image_dir, label_dir):
     def index(folder):
         files = {}
-        for path in (Path(data_root) / folder).iterdir():
-            if path.name.startswith(".") or not path.name.endswith((".nii", ".nii.gz")):
-                continue
-            key = path.name.removesuffix(".gz").removesuffix(".nii")
-            if key in files:
-                raise ValueError(f"Duplicate {folder} ID: {key}")
+        for path in _nifti_files(folder):
+            key = path.name[:-7] if path.name.lower().endswith(".nii.gz") else path.name[:-4]
+            if not key or key in files:
+                raise ValueError(f"Duplicate or empty {folder} ID: {key}")
             files[key] = str(path.resolve())
         return files
 
-    images, labels = index("imagesTr"), index("labelsTr")
+    images, labels = index(image_dir), index(label_dir)
     if not images or images.keys() != labels.keys():
         raise ValueError(f"Empty or unpaired dataset: {sorted(images.keys() ^ labels.keys())}")
     return [dict(patient_id=i, image_path=images[i], label_path=labels[i])
             for i in sorted(images)]
+
+
+def _nifti_files(folder):
+    return sorted(p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")
+                  and p.name.lower().endswith((".nii", ".nii.gz")))
+
+
+def discover_external_patients(external_root):
+    """Discover paired NIfTIs or one CT and named binary masks per patient directory."""
+    root = Path(external_root).resolve()
+    images = next((root / n for n in ("images", "imagesTr") if (root / n).is_dir()), None)
+    labels = next((root / n for n in ("labels", "labelsTr") if (root / n).is_dir()), None)
+    if images or labels:
+        if not (images and labels):
+            raise ValueError("External dataset needs both images and labels directories")
+        return _paired_patients(images, labels)
+
+    patients = []
+    for folder in sorted(root.iterdir()):
+        if not folder.is_dir() or folder.name.startswith("."):
+            continue
+        masks = next((folder / n for n in ("MASKS_NIFTI", "masks") if (folder / n).is_dir()), None)
+        scans = _nifti_files(folder)
+        if not masks and not scans:
+            continue
+        if not masks:
+            raise ValueError(f"Missing mask directory for {folder.name}")
+        for preferred in ("patientiso", "image"):
+            matches = [p for p in scans if p.name.lower() in (preferred + ".nii", preferred + ".nii.gz")]
+            if matches:
+                scans = matches
+                break
+        if len(scans) != 1:
+            raise ValueError(f"Expected one identifiable CT in {folder}")
+        groups = {"vessel": [], "tumor": []}
+        for path in _nifti_files(masks):
+            name = "".join(c for c in path.name.lower() if c.isalnum())
+            if any(k in name for k in ("tumor", "lesion")):
+                groups["tumor"].append(str(path))
+            elif any(k in name for k in ("vessel", "portalvein", "venacava", "hepaticvein")):
+                groups["vessel"].append(str(path))
+        if not any(groups.values()):
+            raise ValueError(f"No recognized vessel or tumor masks in {masks}")
+        patients.append(dict(patient_id=folder.name, image_path=str(scans[0]), mask_paths=groups))
+    if not patients:
+        raise ValueError(f"No external patients found in {root}")
+    return patients
+
+
+def _aligned_mask(scan, path):
+    mask = nib.load(path)
+    if scan.shape != mask.shape or not np.allclose(scan.affine, mask.affine, atol=1e-4):
+        raise ValueError(f"Unaligned image and mask: {path}")
+    return np.asanyarray(mask.dataobj)
+
+
+def _merge_masks(scan, paths):
+    """Merge on the native CT grid, assigning tumor last so it wins overlaps."""
+    merged = np.zeros(scan.shape, np.uint8)
+    for label, group in enumerate(("vessel", "tumor"), 1):
+        for path in paths[group]:
+            mask = _aligned_mask(scan, path)
+            if not np.isfinite(mask).all() or mask.min() < 0:
+                raise ValueError(f"Invalid binary mask: {path}")
+            merged[mask > 0] = label
+    return merged
+
+
+def preprocess_external_dataset(external_root, cache_dir, config, splits_out_path):
+    """Build an isolated external cohort with the Task08 preprocessing policy."""
+    path = Path(splits_out_path)
+    cache = Path(cache_dir)
+    if path.exists() and "external" not in json.loads(path.read_text(encoding="utf-8")):
+        raise ValueError("Refusing to replace a non-external split")
+    patients = discover_external_patients(external_root)
+    manifest = _cache_patients(patients, cache, config, external=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(dict(external=list(manifest), cohort="external"), indent=2) + "\n",
+                   encoding="utf-8")
+    tmp.replace(path)
+    return manifest
+
+
+def load_external_ids(path):
+    """Keep external evaluation separate from the locked train/val/test schema."""
+    splits = json.loads(Path(path).read_text(encoding="utf-8"))
+    ids = splits.get("external")
+    if (not isinstance(ids, list) or not ids or any(k in splits for k in PARTS)
+            or not all(isinstance(i, str) and i and not i.startswith(".")
+                       and "/" not in i and "\\" not in i and ":" not in i for i in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("Expected a standalone external split with unique patient IDs")
+    return ids
 
 
 def audit_dataset(data_root, output_csv=None):
@@ -238,12 +335,11 @@ def window_and_normalize_ct(img_hu, hu_min=-100.0, hu_max=300.0):
 def preprocess_patient(image_path, label_path, target_spacing=(0.8, 0.8, 2.5),
                        hu_window=(-100.0, 300.0), body_hu_threshold=-500.0, margin=12):
     """Return cache arrays and JSON metadata. Crop before changing the voxel grid."""
-    scan, seg = nib.load(image_path), nib.load(label_path)
-    if scan.shape != seg.shape or not np.allclose(scan.affine, seg.affine, atol=1e-4):
-        raise ValueError(f"Unaligned image and mask: {image_path}")
+    scan = nib.load(image_path)
+    label = (_merge_masks(scan, label_path) if isinstance(label_path, dict)
+             else _aligned_mask(scan, label_path))
     spacing = list(map(float, scan.header.get_zooms()[:3]))
     image = scan.get_fdata(dtype=np.float32, caching="unchanged")
-    label = np.asanyarray(seg.dataobj)
     if not np.isfinite(image).all() or not ((label == 0) | (label == 1) | (label == 2)).all():
         raise ValueError(f"Invalid intensities or labels: {image_path}")
     label = label.astype(np.uint8, copy=False)
@@ -275,11 +371,19 @@ def preprocess_patient(image_path, label_path, target_spacing=(0.8, 0.8, 2.5),
 
 def preprocess_dataset(data_root, cache_dir, config, patient_ids=None, overwrite=False):
     """Build uncompressed caches atomically, retaining completed patients on resume."""
+    return _cache_patients(discover_msd_patients(data_root), cache_dir, config, patient_ids, overwrite)
+
+
+def _cache_patients(records, cache_dir, config, patient_ids=None, overwrite=False, *, external=False):
     cache = Path(cache_dir)
     cache.mkdir(parents=True, exist_ok=True)
     path = cache / "manifest.json"
     manifest = json.loads(path.read_text()) if path.exists() else {}
-    patients = {p["patient_id"]: p for p in discover_msd_patients(data_root)}
+    patients = {p["patient_id"]: p for p in records}
+    if any((m.get("cohort") == "external") != external for m in manifest.values()):
+        raise ValueError("Use separate Task08 and external cache directories")
+    if external:
+        manifest = {k: v for k, v in manifest.items() if k in patients}
     ids = sorted(patients if patient_ids is None else set(patient_ids))
     if not ids or not set(ids).issubset(patients):
         raise ValueError("Empty or unknown patient selection")
@@ -290,14 +394,18 @@ def preprocess_dataset(data_root, cache_dir, config, patient_ids=None, overwrite
     def process(pid):
         p = patients[pid]
         dest = cache / f"{pid}.npz"
-        sources = [p["image_path"], p["label_path"]]
+        masks = p.get("mask_paths")
+        labels = masks["vessel"] + masks["tumor"] if masks else [p["label_path"]]
+        sources = [p["image_path"], *labels]
         signature = dict(roi_policy="body_only", paths=sources, modified=[Path(s).stat().st_mtime_ns for s in sources],
                          params=params)
         old = manifest.get(pid, {})
         if (not overwrite and old.get("source") == signature and dest.exists()
                 and dest.stat().st_size == old.get("bytes")):
             return old
-        arrays, meta = preprocess_patient(*sources, **params)
+        arrays, meta = preprocess_patient(p["image_path"], masks or p["label_path"], **params)
+        if external:
+            meta["cohort"] = "external"
         tmp = cache / f"{pid}.tmp.npz"
         np.savez(tmp, **arrays)
         tmp.replace(dest)
