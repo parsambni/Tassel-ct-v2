@@ -289,8 +289,9 @@ class TasselV2Method(MeanTeacherMethod):
         if not self.options["use_class_balanced_pseudo"]:
             return super().masked(logits, labels, mask)
         return class_balanced_pseudo_dice_ce_loss(
-            logits, labels, mask, self.options["bg_pseudo_weight"],
-            self.options["pseudo_dice_weight"], self.options["pseudo_ce_weight"])
+            logits, labels, mask, bg_weight=self.options.get("bg_pseudo_weight"),
+            dice_weight=self.options["pseudo_dice_weight"], ce_weight=self.options["pseudo_ce_weight"],
+            class_weights=self.options.get("pseudo_class_weights"))
 
     def _paste_loss(self, x, y, strong, pseudo, reliable):
         """Exchange a reliable subregion both ways. Score only the two pasted regions."""

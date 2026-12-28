@@ -58,7 +58,7 @@ def test_ablation(level, shape):
         probs = torch.tensor([.96, .01, .03]).view(1, 3, *([1] * (len(shape)-2)))
         thresholds = method.update_thresholds(probs)
         assert thresholds[1] < thresholds[0]
-        torch.testing.assert_close(thresholds, torch.tensor([.95, .70, .70]))
+        torch.testing.assert_close(thresholds, torch.tensor([.95, .75, .75]))
     else:
         cfg_mt = train.load_config(ROOT / "configs/baselines/mt.yaml")
         cfg_mt["model"] = cfg["model"]
@@ -100,13 +100,39 @@ def test_helpers(shape):
     empty = torch.zeros_like(pseudo, dtype=torch.bool)
     assert class_balanced_pseudo_dice_ce_loss(student, pseudo, empty).item() == 0
     ce = torch.nn.functional.cross_entropy(student, pseudo, reduction="none")
-    expected = ce[pseudo > 0].mean() + .25 * ce[pseudo == 0].mean()
+    reliable = torch.rand_like(ce) > .2
+    weights = torch.tensor([1., 2., 1.5])[pseudo] * reliable
+    expected = (ce * weights).sum() / weights.sum()
     torch.testing.assert_close(class_balanced_pseudo_dice_ce_loss(
-        student, pseudo, ~empty, dice_weight=0), expected)
+        student, pseudo, reliable, dice_weight=0), expected)
     assert topological_consistency_loss(student, teacher, empty).item() == 0
     topo = topological_consistency_loss(student, teacher)
     topo.backward()
     assert teacher.grad is None and student.grad.isfinite().all() and student.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("cls,ratio", [(1, 2.), (2, 1.5)])
+def test_voxel_ce_gradient_ratio(cls, ratio):
+    # Isolate CE at equal confidence, with one ignored voxel at the end.
+    for background in (1, 1000):
+        logits = torch.zeros(1, 3, 1, background + 2, requires_grad=True)
+        labels = torch.zeros_like(logits[:, 0], dtype=torch.long)
+        labels[..., 0], labels[..., -1] = cls, -1
+        loss = class_balanced_pseudo_dice_ce_loss(
+            logits, labels, labels >= 0, dice_weight=0, bg_weight=.85, class_weights=(1., 2., 1.5))
+        loss.backward()
+        grad = logits.grad[0, :, 0]
+        assert grad[:, -1].count_nonzero() == 0
+        assert (grad[cls, 0] / grad[0, 1]).item() == pytest.approx(ratio)
+        assert grad[cls, 0].item() == pytest.approx(-2 / 3 * ratio / (background + ratio))
+
+
+def test_legacy_bg_weight():
+    logits = torch.randn(1, 3, 1, 3)
+    labels = torch.arange(3).reshape(1, 1, 3)
+    expected = torch.nn.functional.cross_entropy(logits, labels, weight=torch.tensor([.85, 1., 1.]))
+    actual = class_balanced_pseudo_dice_ce_loss(logits, labels, labels >= 0, .85, dice_weight=0)
+    torch.testing.assert_close(actual, expected)
 
 
 def test_smoke_resume_and_eval(tmp_path, monkeypatch):

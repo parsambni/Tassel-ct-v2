@@ -16,10 +16,11 @@ ssl:
 
   fixed_threshold: 0.85
   thresh_ema: 0.99
-  thresh_min: 0.70
+  thresh_min: 0.75
   thresh_max: 0.95
 
-  bg_pseudo_weight: 0.85
+  pseudo_class_weights: [1.0, 2.0, 1.5]
+  bg_pseudo_weight: 0.85  # Fallback when pseudo_class_weights is omitted
   pseudo_dice_weight: 1.0
   pseudo_ce_weight: 1.0
   consistency_weight: 0.5

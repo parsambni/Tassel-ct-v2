@@ -126,25 +126,28 @@ def masked_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, dice_weight
     return _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, None)
 
 
-def class_balanced_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, bg_weight=.25,
-                                       dice_weight=1., ce_weight=1., smooth=1e-5):
-    """Sum independently normalized foreground CE and downweighted background CE."""
-    return _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, bg_weight)
+def class_balanced_pseudo_dice_ce_loss(logits, pseudo_labels, reliable_mask, bg_weight=None,
+                                       dice_weight=1., ce_weight=1., smooth=1e-5, *,
+                                       class_weights=None):
+    """Normalize CE once across reliable voxels. Dice retains equal foreground class weighting."""
+    if class_weights is None:
+        class_weights = (1., 2., 1.5) if bg_weight is None else (bg_weight, 1., 1.)
+    return _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth,
+                        class_weights)
 
 
-def _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, bg_weight):
+def _pseudo_loss(logits, pseudo_labels, reliable_mask, dice_weight, ce_weight, smooth, class_weights):
     mask = reliable_mask.bool()
     labels = pseudo_labels.long().masked_fill(~mask, 0)
     scores = logits.float()
     ce = F.cross_entropy(scores, labels, reduction="none")
-
-    def mean_ce(region):
-        return (ce * region).sum() / region.sum().clamp_min(1)
-
-    if bg_weight is None:
-        classification = mean_ce(mask)
-    else:
-        classification = mean_ce(labels > 0) + bg_weight * mean_ce(mask & (labels == 0))
+    weights = mask
+    if class_weights is not None:
+        per_class = torch.as_tensor(class_weights, dtype=scores.dtype, device=scores.device)
+        if per_class.shape != (scores.shape[1],):
+            raise ValueError("Expected one pseudo-label weight per class")
+        weights = per_class[labels] * mask
+    classification = (ce * weights).sum() / weights.sum().clamp_min(1.)
     probs = scores.softmax(1)[:, 1:] * mask[:, None]
     truth = F.one_hot(labels, scores.shape[1]).movedim(-1, 1)[:, 1:].float()
     axes = (0, *range(2, logits.ndim))
