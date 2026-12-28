@@ -48,7 +48,7 @@ def test_ablation(level, shape):
     cfg["model"].update(name="resunet3d" if len(shape) == 5 else "resunet25d",
                         in_channels=shape[1], base_channels=4, channel_mults=[1, 2, 4, 8])
     cfg["ssl"].update({key: i < level for i, key in enumerate(TOGGLES)})
-    cfg["ssl"]["copypaste_prob"] = 1.
+    cfg["ssl"].update(use_confident_copypaste=True, copypaste_prob=1.)
     student = build_model(cfg)
     criterion = build_supervised_loss(cfg)
     method = build_ssl_method(cfg, student, criterion, "cpu")
@@ -58,7 +58,7 @@ def test_ablation(level, shape):
         probs = torch.tensor([.96, .01, .03]).view(1, 3, *([1] * (len(shape)-2)))
         thresholds = method.update_thresholds(probs)
         assert thresholds[1] < thresholds[0]
-        torch.testing.assert_close(thresholds, torch.tensor([.95, .65, .65]))
+        torch.testing.assert_close(thresholds, torch.tensor([.95, .70, .70]))
     else:
         cfg_mt = train.load_config(ROOT / "configs/baselines/mt.yaml")
         cfg_mt["model"] = cfg["model"]

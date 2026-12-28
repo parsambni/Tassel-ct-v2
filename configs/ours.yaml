@@ -16,10 +16,10 @@ ssl:
 
   fixed_threshold: 0.85
   thresh_ema: 0.99
-  thresh_min: 0.65
+  thresh_min: 0.70
   thresh_max: 0.95
 
-  bg_pseudo_weight: 0.25
+  bg_pseudo_weight: 0.85
   pseudo_dice_weight: 1.0
   pseudo_ce_weight: 1.0
   consistency_weight: 0.5
@@ -28,7 +28,7 @@ ssl:
   boundary_emphasis: 1.5
   target_noise_std: 0.06
   target_intensity_scale: 0.20
-  use_confident_copypaste: true
+  use_confident_copypaste: false
   copypaste_prob: 0.5
   cutmix_ratio_range: [0.3, 0.55]
 
